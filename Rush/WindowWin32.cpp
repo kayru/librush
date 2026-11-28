@@ -358,7 +358,7 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 	case WM_MBUTTONUP:
 	case WM_MOUSEWHEEL:
 	case WM_MOUSEHWHEEL:
-		if (!m_osInputEnabled)
+		if (!m_osInputEnabled || m_inSizeMove)
 		{
 			return false;
 		}
@@ -366,7 +366,7 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 		return true;
 
 	case WM_INPUT:
-		if (m_mouseLocked && m_osInputEnabled)
+		if (m_mouseLocked && m_osInputEnabled && !m_inSizeMove)
 		{
 			processRawMouse(HRAWINPUT(lparam));
 		}
@@ -377,12 +377,17 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 	case WM_KEYDOWN:
 	case WM_KEYUP:
 	case WM_CHAR:
-	case WM_SYSCHAR: return m_osInputEnabled && processKeyEvent(msg, wparam, lparam);
+	case WM_SYSCHAR: return m_osInputEnabled && !m_inSizeMove && processKeyEvent(msg, wparam, lparam);
 
 	case WM_SIZE: processSizeEvent(wparam, lparam); return true;
 
 	case WM_ENTERSIZEMOVE:
 		m_inSizeMove = true;
+		setFocused(false);
+		if (m_mouseLocked)
+		{
+			ClipCursor(nullptr);
+		}
 		break;
 
 	case WM_SYSCOMMAND:
@@ -417,9 +422,21 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 	case WM_EXITSIZEMOVE:
 		m_inSizeMove = false;
 		finishResizing();
+		if (GetFocus() == m_hwnd)
+		{
+			setFocused(true);
+			if (m_mouseLocked)
+			{
+				clipCursorToClient(m_hwnd);
+			}
+		}
 		break;
 
 	case WM_SETFOCUS:
+		if (m_inSizeMove)
+		{
+			break;
+		}
 		setFocused(true);
 		// Losing focus drops the clip
 		if (m_mouseLocked)
