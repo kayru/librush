@@ -195,7 +195,9 @@ void runModalFrame()
 	g_inModalFrame = true;
 	if (!g_frameBegun)
 	{
-		beginFrame();
+		takeNextFrameStart();
+		Gfx_BeginFrame();
+		g_frameBegun = true;
 	}
 	finishFrame();
 	g_inModalFrame = false;

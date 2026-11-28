@@ -13,7 +13,9 @@
 namespace Rush
 {
 void runModalFrame();
-}
+void suspendApp();
+void resumeApp();
+} // namespace Rush
 
 #ifndef WM_NCMOUSEHOVER
 #define WM_NCMOUSEHOVER 0x02A0
@@ -381,8 +383,19 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
 	case WM_ENTERSIZEMOVE:
 		m_inSizeMove = true;
-		InvalidateRect(m_hwnd, nullptr, FALSE);
 		break;
+
+	case WM_SYSCOMMAND:
+		if ((wparam & 0xFFF0) != SC_MOVE)
+		{
+			break;
+		}
+		m_inMove = true;
+		suspendApp();
+		DefWindowProcW(hwnd, msg, wparam, lparam);
+		m_inMove = false;
+		resumeApp();
+		return true;
 
 	case WM_PAINT:
 		if (!m_inSizeMove)
@@ -394,8 +407,11 @@ bool WindowWin32::processMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 			BeginPaint(m_hwnd, &paint);
 			EndPaint(m_hwnd, &paint);
 		}
-		runModalFrame();
-		InvalidateRect(m_hwnd, nullptr, FALSE);
+
+		if (!m_inMove)
+		{
+			runModalFrame();
+		}
 		return true;
 
 	case WM_EXITSIZEMOVE:
@@ -634,11 +650,6 @@ void WindowWin32::processSizeEvent(WPARAM wparam, LPARAM lparam)
 		m_minimized = false;
 		m_maximized = false;
 		finishResizing();
-	}
-
-	if (m_inSizeMove)
-	{
-		runModalFrame();
 	}
 }
 

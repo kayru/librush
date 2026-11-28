@@ -54,6 +54,26 @@ u64 takeNextFrameStart()
 	return start;
 }
 
+static PlatformCallback_Suspend g_onSuspend   = nullptr;
+static PlatformCallback_Resume  g_onResume    = nullptr;
+static void*                    g_appUserData = nullptr;
+
+void suspendApp()
+{
+	if (g_onSuspend)
+	{
+		g_onSuspend(g_appUserData);
+	}
+}
+
+void resumeApp()
+{
+	if (g_onResume)
+	{
+		g_onResume(g_appUserData);
+	}
+}
+
 // Handlers may run on any thread (a new one on Windows): volatile sig_atomic_t covers only the interrupted thread
 static std::atomic<int> g_terminationSignal = 0;
 static_assert(std::atomic<int>::is_always_lock_free);
@@ -109,6 +129,10 @@ void Platform_Startup(const AppConfig& cfg)
 	RUSH_ASSERT(g_mainGfxContext == nullptr);
 
 	g_exitRequested = false;
+
+	g_onSuspend   = cfg.onSuspend;
+	g_onResume    = cfg.onResume;
+	g_appUserData = cfg.userData;
 
 	GfxConfig gfxConfig;
 	if (cfg.gfxConfig)
@@ -168,6 +192,10 @@ void Platform_Shutdown()
 
 	g_mainGfxDevice = nullptr;
 	g_mainGfxContext = nullptr;
+
+	g_onSuspend   = nullptr;
+	g_onResume    = nullptr;
+	g_appUserData = nullptr;
 }
 
 #if !defined(RUSH_PLATFORM_SPECIFIC_MAIN)

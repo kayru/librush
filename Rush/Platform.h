@@ -58,7 +58,6 @@ struct AppConfig
 	PlatformCallback_Update   onUpdate = nullptr;
 	PlatformCallback_Shutdown onShutdown = nullptr;
 
-	// iOS: the app left / returns to the foreground. No frames run in between.
 	PlatformCallback_Suspend onSuspend = nullptr;
 	PlatformCallback_Resume  onResume  = nullptr;
 };

@@ -47,6 +47,7 @@ private:
 	bool m_maximized = false;
 	bool m_minimized = false;
 	bool m_inSizeMove = false;
+	bool m_inMove = false;
 	Tuple2i m_windowedSize;
 	Tuple2i m_windowedPos;
 
