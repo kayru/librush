@@ -2861,6 +2861,8 @@ void GfxContext::split()
 
 void GfxContext::submit(VkQueue queue, VkSemaphore timelineSemaphore, u64 timelineValue, VkSemaphore binarySemaphore)
 {
+	RUSH_ASSERT_MSG(m_openBufferUpdates.empty(), "Submitting with a Gfx_BeginUpdateBuffer not yet ended");
+
 	if (!m_pendingBufferUploads.empty())
 	{
 		GfxContext* uploadContext = getUploadContext();
@@ -6636,7 +6638,39 @@ void* Gfx_BeginUpdateBuffer(GfxContext* rc, GfxBufferArg h, u32 size)
 	cmd.dstBuffer = buffer.info.buffer;
 	cmd.region    = region;
 
-	bool isNewCommand = true;
+	rc->m_openBufferUpdates.push_back(cmd);
+
+	return block.mappedBuffer;
+}
+
+void Gfx_EndUpdateBuffer(GfxContext* rc, GfxBufferArg h)
+{
+	if (!h.valid())
+	{
+		return;
+	}
+
+	const BufferVK& buffer = g_device->m_resources.buffers[h];
+
+	auto& open = rc->m_openBufferUpdates;
+	u32   index = u32(open.size());
+	for (u32 i = 0; i < u32(open.size()); ++i)
+	{
+		if (open[i].dstBuffer == buffer.info.buffer && open[i].region.dstOffset == buffer.info.offset)
+		{
+			index = i;
+			break;
+		}
+	}
+
+	RUSH_ASSERT_MSG(index < open.size(), "Gfx_EndUpdateBuffer without a matching Gfx_BeginUpdateBuffer");
+	if (index == open.size())
+	{
+		return;
+	}
+
+	const GfxContext::BufferCopyCommand cmd = open[index];
+	open.remove(index);
 
 	if (!rc->m_pendingBufferUploads.empty())
 	{
@@ -6645,20 +6679,13 @@ void* Gfx_BeginUpdateBuffer(GfxContext* rc, GfxBufferArg h, u32 size)
 		    cmd.region.srcOffset == (lastCmd.region.srcOffset + lastCmd.region.size) &&
 		    cmd.region.dstOffset == (lastCmd.region.dstOffset + lastCmd.region.size))
 		{
-			lastCmd.region.size += region.size;
-			isNewCommand = false;
+			lastCmd.region.size += cmd.region.size;
+			return;
 		}
 	}
 
-	if (isNewCommand)
-	{
-		rc->m_pendingBufferUploads.push_back(cmd);
-	}
-
-	return block.mappedBuffer;
+	rc->m_pendingBufferUploads.push_back(cmd);
 }
-
-void Gfx_EndUpdateBuffer(GfxContext* rc, GfxBufferArg h) {}
 
 u64 Gfx_GetBufferAddress(GfxBufferArg h)
 {

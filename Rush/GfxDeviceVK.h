@@ -908,6 +908,7 @@ public:
 	};
 
 	DynamicArray<BufferCopyCommand> m_pendingBufferUploads;
+	DynamicArray<BufferCopyCommand> m_openBufferUpdates;
 
 	GfxDevice* m_device = nullptr;
 	VkDevice m_vulkanDevice = VK_NULL_HANDLE;
