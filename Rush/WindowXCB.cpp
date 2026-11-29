@@ -558,7 +558,7 @@ void WindowXCB::applyMouseLock(bool state)
 		} mask = {{XCB_INPUT_DEVICE_ALL_MASTER, 1}, state ? u32(XCB_INPUT_XI_EVENT_MASK_RAW_MOTION) : 0u};
 		xcb_input_xi_select_events(g_xcbConnection, g_xcbScreen->root, 1, &mask.head);
 	}
-	if (state && !g_xinputOpcode)
+	if (state && !g_xinputOpcode && m_mouseLockMode == MouseLock::Pinned)
 	{
 		m_mouseLockMode = MouseLock::Hidden;
 	}
@@ -793,7 +793,7 @@ void WindowXCB::pollEvents()
 	}
 
 	// One warp per batch: re-center once the previous warp has taken effect
-	if (m_mouseLocked && m_mouseLockMode == MouseLock::Hidden && !m_warpPending)
+	if (m_mouseLocked && m_mouseLockMode != MouseLock::Pinned && !m_warpPending)
 	{
 		const Vec2 center = lockCenter();
 		if (m_lockPointerPos.x != center.x || m_lockPointerPos.y != center.y)
@@ -983,7 +983,8 @@ void WindowXCB::processEvent(const xcb_generic_event_t* xcbEvent)
 				break;
 			}
 			const u32 axes = *xcb_input_raw_button_press_valuator_mask(event);
-			const xcb_input_fp3232_t* value = xcb_input_raw_button_press_axisvalues_raw(event);
+			const xcb_input_fp3232_t* value = m_mouseLockMode == MouseLock::Look ? xcb_input_raw_button_press_axisvalues_raw(event)
+																			   : xcb_input_raw_button_press_axisvalues(event);
 			Vec2 delta(0.0f);
 			if (axes & 1)
 			{

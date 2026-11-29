@@ -282,7 +282,14 @@ void Window::setMouseLock(bool state, MouseLock mode)
 
 Vec2 Window::pinnedCursorPos() const
 {
-	return Vec2(clamp(m_mouse.pos.x, 0.0f, float(max(m_size.x - 1, 0))), clamp(m_mouse.pos.y, 0.0f, float(max(m_size.y - 1, 0))));
+	// Kept off the edges, so motion out of the window still moves the cursor before the warp back
+	static constexpr float Margin = 16.0f;
+	const auto inside = [](float v, float size)
+	{
+		const float m = min(Margin, size * 0.5f);
+		return clamp(v, m, max(size - 1.0f - m, m));
+	};
+	return Vec2(inside(m_mouse.pos.x, float(m_size.x)), inside(m_mouse.pos.y, float(m_size.y)));
 }
 
 void Window::setFocused(bool focused)

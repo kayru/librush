@@ -202,10 +202,12 @@ struct WindowDesc
 	WindowCloseBehavior closeBehavior     = WindowCloseBehavior::Close;
 };
 
-// Hidden: the cursor hides and goes back where the lock began. Pinned: it shows, kept inside the window at the locked
-// position, and stays where the lock ends
+// Look: raw motion, the cursor hidden and put back where the lock began. Hidden: motion as the cursor would move, the
+// cursor hidden and put back. Pinned: motion as the cursor would move, the cursor shown inside the window at the locked
+// position and left where the lock ends
 enum class MouseLock : u8
 {
+	Look,
 	Hidden,
 	Pinned,
 };
@@ -222,7 +224,7 @@ public:
 	virtual void  setCaption(const char* str)  = 0;
 	virtual void  setSize(const Tuple2i& size) = 0;
 	virtual void  setPosition(const Tuple2i& position){};
-	void setMouseLock(bool state, MouseLock mode = MouseLock::Hidden);
+	void setMouseLock(bool state, MouseLock mode = MouseLock::Look);
 	bool isMouseLocked() const { return m_mouseLocked; }
 	MouseLock mouseLockMode() const { return m_mouseLockMode; }
 	virtual bool  setFullscreen(bool state) { return false; }
@@ -319,7 +321,7 @@ protected:
 	bool m_focused;
 	bool m_fullScreen;
 	bool m_mouseLocked = false;
-	MouseLock m_mouseLockMode = MouseLock::Hidden;
+	MouseLock m_mouseLockMode = MouseLock::Look;
 	bool m_osInputEnabled = true;
 
 	MouseState    m_mouse;

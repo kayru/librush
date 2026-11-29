@@ -29,6 +29,8 @@ private:
 
 	void processMouseEvent(UINT message, WPARAM wparam, LPARAM lparam);
 	void processRawMouse(HRAWINPUT handle);
+	void warpCursor(Vec2 clientPos);
+	Vec2 lockAnchor() const;
 	void onMouseButton(u32 button, bool down, Vec2 pos);
 	bool processKeyEvent(UINT message, WPARAM wparam, LPARAM lparam);
 	void processChar(u32 unit);
@@ -60,6 +62,7 @@ private:
 
 	Vec2 m_rawAbsolute = Vec2(0.0f);
 	bool m_rawAbsoluteValid = false;
+	Vec2 m_warpTarget = Vec2(0.0f);
 };
 }
 

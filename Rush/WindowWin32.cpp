@@ -496,14 +496,20 @@ void WindowWin32::processRawMouse(HRAWINPUT handle)
 	if (delta.x != 0.0f || delta.y != 0.0f)
 	{
 		processInput(WindowEvent::MouseMove(m_mouse.pos + delta));
-		if (m_mouseLockMode == MouseLock::Pinned)
-		{
-			const Vec2 pinned = pinnedCursorPos();
-			POINT pos = {(LONG)pinned.x, (LONG)pinned.y};
-			ClientToScreen(m_hwnd, &pos);
-			SetCursorPos(pos.x, pos.y);
-		}
 	}
+}
+
+void WindowWin32::warpCursor(Vec2 clientPos)
+{
+	m_warpTarget = Vec2(floorf(clientPos.x), floorf(clientPos.y));
+	POINT pos = {(LONG)m_warpTarget.x, (LONG)m_warpTarget.y};
+	ClientToScreen(m_hwnd, &pos);
+	SetCursorPos(pos.x, pos.y);
+}
+
+Vec2 WindowWin32::lockAnchor() const
+{
+	return m_mouseLockMode == MouseLock::Pinned ? pinnedCursorPos() : Vec2(float(m_size.x / 2), float(m_size.y / 2));
 }
 
 void WindowWin32::applyMouseLock(bool state)
@@ -511,17 +517,27 @@ void WindowWin32::applyMouseLock(bool state)
 	if (state)
 	{
 		clipCursorToClient(m_hwnd);
-		m_rawAbsoluteValid = false;
-		registerRawMouse(0, m_hwnd);
+		if (m_mouseLockMode == MouseLock::Look)
+		{
+			m_rawAbsoluteValid = false;
+			registerRawMouse(0, m_hwnd);
+		}
+		else
+		{
+			warpCursor(lockAnchor());
+		}
 
-		if (m_mouseLockMode == MouseLock::Hidden)
+		if (m_mouseLockMode != MouseLock::Pinned)
 		{
 			ShowCursor(FALSE);
 		}
 	}
 	else
 	{
-		registerRawMouse(RIDEV_REMOVE, nullptr);
+		if (m_mouseLockMode == MouseLock::Look)
+		{
+			registerRawMouse(RIDEV_REMOVE, nullptr);
+		}
 		ClipCursor(nullptr);
 
 		POINT restorePos;
@@ -530,7 +546,7 @@ void WindowWin32::applyMouseLock(bool state)
 		ClientToScreen(m_hwnd, &restorePos);
 		SetCursorPos(restorePos.x, restorePos.y);
 
-		if (m_mouseLockMode == MouseLock::Hidden)
+		if (m_mouseLockMode != MouseLock::Pinned)
 		{
 			ShowCursor(TRUE);
 		}
@@ -557,9 +573,15 @@ void WindowWin32::processMouseEvent(UINT message, WPARAM wparam, LPARAM lparam)
 	Vec2 pos;
 	if (m_mouseLocked)
 	{
-		// Locked motion comes from WM_INPUT
+		// A look lock's motion comes from WM_INPUT; the others' from the cursor, put back after each move
 		if (message == WM_MOUSEMOVE)
 		{
+			const Vec2 delta = Vec2((float)xPos, (float)yPos) - m_warpTarget;
+			if (m_mouseLockMode != MouseLock::Look && (delta.x != 0.0f || delta.y != 0.0f))
+			{
+				processInput(WindowEvent::MouseMove(m_mouse.pos + delta));
+				warpCursor(lockAnchor());
+			}
 			return;
 		}
 		pos = m_mouse.pos;
