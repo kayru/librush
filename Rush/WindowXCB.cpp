@@ -539,7 +539,7 @@ void WindowXCB::grabPointer()
 {
 	const u16 eventMask = XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE;
 	const xcb_grab_pointer_cookie_t cookie = xcb_grab_pointer(g_xcbConnection, 1, m_nativeHandle, eventMask,
-		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, m_nativeHandle, m_hiddenCursor, XCB_CURRENT_TIME);
+		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, m_nativeHandle, m_mouseLockMode == MouseLock::Pinned ? xcb_cursor_t(XCB_CURSOR_NONE) : m_hiddenCursor, XCB_CURRENT_TIME);
 	xcb_grab_pointer_reply_t* reply = xcb_grab_pointer_reply(g_xcbConnection, cookie, nullptr);
 	// Not fatal: the hidden window cursor and center warps still work while the
 	// pointer is over the window; the grab is retried on the next focus-in
@@ -558,7 +558,15 @@ void WindowXCB::applyMouseLock(bool state)
 		} mask = {{XCB_INPUT_DEVICE_ALL_MASTER, 1}, state ? u32(XCB_INPUT_XI_EVENT_MASK_RAW_MOTION) : 0u};
 		xcb_input_xi_select_events(g_xcbConnection, g_xcbScreen->root, 1, &mask.head);
 	}
-	if (state)
+	if (state && !g_xinputOpcode)
+	{
+		m_mouseLockMode = MouseLock::Hidden;
+	}
+	if (state && m_mouseLockMode == MouseLock::Pinned)
+	{
+		grabPointer();
+	}
+	else if (state)
 	{
 		if (!m_hiddenCursor)
 		{
@@ -785,7 +793,7 @@ void WindowXCB::pollEvents()
 	}
 
 	// One warp per batch: re-center once the previous warp has taken effect
-	if (m_mouseLocked && !m_warpPending)
+	if (m_mouseLocked && m_mouseLockMode == MouseLock::Hidden && !m_warpPending)
 	{
 		const Vec2 center = lockCenter();
 		if (m_lockPointerPos.x != center.x || m_lockPointerPos.y != center.y)
@@ -989,6 +997,11 @@ void WindowXCB::processEvent(const xcb_generic_event_t* xcbEvent)
 			if (delta.x != 0.0f || delta.y != 0.0f)
 			{
 				processInput(WindowEvent::MouseMove(m_mouse.pos + delta));
+				if (m_mouseLockMode == MouseLock::Pinned)
+				{
+					warpPointer(pinnedCursorPos());
+					xcb_flush(g_xcbConnection);
+				}
 			}
 			break;
 		}

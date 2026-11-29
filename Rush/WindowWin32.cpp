@@ -496,6 +496,13 @@ void WindowWin32::processRawMouse(HRAWINPUT handle)
 	if (delta.x != 0.0f || delta.y != 0.0f)
 	{
 		processInput(WindowEvent::MouseMove(m_mouse.pos + delta));
+		if (m_mouseLockMode == MouseLock::Pinned)
+		{
+			const Vec2 pinned = pinnedCursorPos();
+			POINT pos = {(LONG)pinned.x, (LONG)pinned.y};
+			ClientToScreen(m_hwnd, &pos);
+			SetCursorPos(pos.x, pos.y);
+		}
 	}
 }
 
@@ -507,7 +514,10 @@ void WindowWin32::applyMouseLock(bool state)
 		m_rawAbsoluteValid = false;
 		registerRawMouse(0, m_hwnd);
 
-		ShowCursor(FALSE);
+		if (m_mouseLockMode == MouseLock::Hidden)
+		{
+			ShowCursor(FALSE);
+		}
 	}
 	else
 	{
@@ -520,7 +530,10 @@ void WindowWin32::applyMouseLock(bool state)
 		ClientToScreen(m_hwnd, &restorePos);
 		SetCursorPos(restorePos.x, restorePos.y);
 
-		ShowCursor(TRUE);
+		if (m_mouseLockMode == MouseLock::Hidden)
+		{
+			ShowCursor(TRUE);
+		}
 	}
 }
 

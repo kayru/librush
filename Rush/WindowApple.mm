@@ -498,6 +498,10 @@ void WindowMac::updateResolutionScale()
 void WindowMac::applyMouseLock(bool state)
 {
 	CGAssociateMouseAndMouseCursorPosition(!state);
+	if (m_mouseLockMode == MouseLock::Pinned)
+	{
+		return;
+	}
 	if (state)
 	{
 		[NSCursor hide];
@@ -674,6 +678,16 @@ bool WindowMac::processEvent(NSEvent* event)
 				pos = Vec2(xPos, yPos);
 			}
 			processInput(WindowEvent::MouseMove(pos));
+			if (m_mouseLocked && m_mouseLockMode == MouseLock::Pinned && m_nativeWindow)
+			{
+				const Vec2 pinned = pinnedCursorPos();
+				NSView* contentView = [m_nativeWindow contentView];
+				NSPoint inWindow = NSMakePoint((CGFloat)pinned.x, (CGFloat)getSize().y - (CGFloat)pinned.y);
+				inWindow = contentView ? [contentView convertPoint:inWindow toView:nil] : inWindow;
+				const NSPoint onScreen = [m_nativeWindow convertPointToScreen:inWindow];
+				const CGFloat mainHeight = [[[NSScreen screens] firstObject] frame].size.height;
+				CGWarpMouseCursorPosition(CGPointMake(onScreen.x, mainHeight - onScreen.y));
+			}
 			return true;
 		}
 		case NSEventTypeLeftMouseDown:

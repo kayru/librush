@@ -253,8 +253,12 @@ bool Window::processResize(Tuple2i size)
 	return true;
 }
 
-void Window::setMouseLock(bool state)
+void Window::setMouseLock(bool state, MouseLock mode)
 {
+	if (m_mouseLocked && state && mode != m_mouseLockMode)
+	{
+		setMouseLock(false);
+	}
 	if (m_mouseLocked == state)
 	{
 		return;
@@ -262,6 +266,11 @@ void Window::setMouseLock(bool state)
 	if (state)
 	{
 		m_preLockMousePos = m_mouse.pos;
+		m_mouseLockMode = mode;
+	}
+	else if (m_mouseLockMode == MouseLock::Pinned)
+	{
+		m_preLockMousePos = pinnedCursorPos();
 	}
 	m_mouseLocked = state;
 	applyMouseLock(state);
@@ -269,6 +278,11 @@ void Window::setMouseLock(bool state)
 	{
 		m_mouse.pos = m_preLockMousePos;
 	}
+}
+
+Vec2 Window::pinnedCursorPos() const
+{
+	return Vec2(clamp(m_mouse.pos.x, 0.0f, float(max(m_size.x - 1, 0))), clamp(m_mouse.pos.y, 0.0f, float(max(m_size.y - 1, 0))));
 }
 
 void Window::setFocused(bool focused)
