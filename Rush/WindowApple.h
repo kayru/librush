@@ -87,6 +87,9 @@ public:
 	bool processEvent(NSEvent* event);
 	void updateResolutionScale();
 
+	void beginNativeFullscreenTransition();
+	void endNativeFullscreenTransition(bool fullScreen);
+
 private:
 	void applyMouseLock(bool state) override;
 	bool isContentMouseDown(NSEvent* event) const;
@@ -95,6 +98,8 @@ private:
 	Vec2 m_windowedFrameOrigin = Vec2(0.0f);
 	Vec2 m_windowedFrameSize = Vec2(0.0f);
 	u32 m_windowedStyleMask = 0;
+	u64 m_windowedCollectionBehavior = 0;
+	bool m_nativeFullscreenTransition = false;
 	Key m_keyOfCode[128] = {};
 };
 

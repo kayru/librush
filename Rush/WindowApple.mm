@@ -40,6 +40,12 @@ using namespace Rush;
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification;
 - (void)windowDidBecomeKey:(NSNotification *)notification;
 - (void)windowDidResignKey:(NSNotification *)notification;
+- (void)windowWillEnterFullScreen:(NSNotification*)notification;
+- (void)windowDidEnterFullScreen:(NSNotification*)notification;
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)window;
+- (void)windowWillExitFullScreen:(NSNotification*)notification;
+- (void)windowDidExitFullScreen:(NSNotification*)notification;
+- (void)windowDidFailToExitFullScreen:(NSWindow*)window;
 
 @end
 
@@ -133,6 +139,40 @@ using namespace Rush;
 {
 	RushWindow* window = notification.object;
 	window->parent->setFocused(false);
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification*)notification
+{
+	RushWindow* window = notification.object;
+	window->parent->beginNativeFullscreenTransition();
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification
+{
+	RushWindow* window = notification.object;
+	window->parent->endNativeFullscreenTransition(true);
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)window
+{
+	((RushWindow*)window)->parent->endNativeFullscreenTransition(false);
+}
+
+- (void)windowWillExitFullScreen:(NSNotification*)notification
+{
+	RushWindow* window = notification.object;
+	window->parent->beginNativeFullscreenTransition();
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification
+{
+	RushWindow* window = notification.object;
+	window->parent->endNativeFullscreenTransition(false);
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow*)window
+{
+	((RushWindow*)window)->parent->endNativeFullscreenTransition(true);
 }
 
 @end
@@ -519,17 +559,32 @@ bool WindowMac::setFullscreen(bool state)
 		return true;
 	}
 
+	if (m_nativeFullscreenTransition)
+	{
+		return false;
+	}
+
+	if ([m_nativeWindow styleMask] & NSWindowStyleMaskFullScreen)
+	{
+		// AppKit throws if NSWindowStyleMaskFullScreen is cleared outside its own transition
+		[m_nativeWindow toggleFullScreen:nil];
+		return true;
+	}
+
 	if (state)
 	{
-		// The frame, title bar included: restoring the content size as a frame would lose the title bar's height
+		// Save the frame rather than the content size so the restored window keeps its title bar height
 		const NSRect frame = [m_nativeWindow frame];
 		m_windowedFrameOrigin = Vec2((float)frame.origin.x, (float)frame.origin.y);
 		m_windowedFrameSize = Vec2((float)frame.size.width, (float)frame.size.height);
 		m_windowedStyleMask = (u32)[m_nativeWindow styleMask];
+		m_windowedCollectionBehavior = (u64)[m_nativeWindow collectionBehavior];
 
 		NSScreen* screen = [m_nativeWindow screen] ?: [NSScreen mainScreen];
 		const NSRect screenFrame = [screen frame];
 
+		[m_nativeWindow setCollectionBehavior:(m_nativeWindow.collectionBehavior
+			& ~NSWindowCollectionBehaviorFullScreenPrimary) | NSWindowCollectionBehaviorFullScreenNone];
 		[m_nativeWindow setStyleMask:NSWindowStyleMaskBorderless];
 		[m_nativeWindow setFrame:screenFrame display:YES];
 		[m_nativeWindow setLevel:NSMainMenuWindowLevel + 1];
@@ -537,6 +592,7 @@ bool WindowMac::setFullscreen(bool state)
 	else
 	{
 		[m_nativeWindow setStyleMask:(NSWindowStyleMask)m_windowedStyleMask];
+		[m_nativeWindow setCollectionBehavior:(NSWindowCollectionBehavior)m_windowedCollectionBehavior];
 		[m_nativeWindow setLevel:NSNormalWindowLevel];
 
 		const NSRect restoreFrame = NSMakeRect(
@@ -550,6 +606,18 @@ bool WindowMac::setFullscreen(bool state)
 	updateResolutionScale();
 
 	return true;
+}
+
+void WindowMac::beginNativeFullscreenTransition()
+{
+	m_nativeFullscreenTransition = true;
+}
+
+void WindowMac::endNativeFullscreenTransition(bool fullScreen)
+{
+	m_nativeFullscreenTransition = false;
+	m_fullScreen = fullScreen;
+	updateResolutionScale();
 }
 
 bool WindowMac::isContentMouseDown(NSEvent* event) const
