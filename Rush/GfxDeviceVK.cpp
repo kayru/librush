@@ -28,6 +28,12 @@
 namespace Rush
 {
 
+static_assert(sizeof(GfxRayTracingInstanceDesc) == sizeof(VkAccelerationStructureInstanceKHR));
+static_assert(u32(GfxRayTracingInstanceFlags::TriangleCullDisable) == VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
+static_assert(u32(GfxRayTracingInstanceFlags::TriangleFlipFacing) == VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR);
+static_assert(u32(GfxRayTracingInstanceFlags::ForceOpaque) == VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+static_assert(u32(GfxRayTracingInstanceFlags::ForceNonOpaque) == VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
+
 class GfxDevice;
 class GfxContext;
 

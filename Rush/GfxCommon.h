@@ -1033,6 +1033,17 @@ enum class GfxRayTracingGeometryType
 	// Procedural,
 };
 
+enum class GfxRayTracingInstanceFlags : u8
+{
+	None                = 0,
+	TriangleCullDisable = 0x1,
+	TriangleFlipFacing  = 0x2,
+	ForceOpaque         = 0x4,
+	ForceNonOpaque      = 0x8,
+};
+
+RUSH_IMPLEMENT_FLAG_OPERATORS(GfxRayTracingInstanceFlags, u8);
+
 struct GfxRayTracingInstanceDesc
 {
 	float transform[12];
@@ -1052,7 +1063,12 @@ struct GfxRayTracingInstanceDesc
 
 		instanceMask = 0xFF;
 	}
+
+	void setFlags(GfxRayTracingInstanceFlags value) { flags = u32(value); }
+	GfxRayTracingInstanceFlags getFlags() const { return GfxRayTracingInstanceFlags(flags); }
 };
+
+static_assert(sizeof(GfxRayTracingInstanceDesc) == 64);
 
 enum class GfxAccelerationStructureType
 {

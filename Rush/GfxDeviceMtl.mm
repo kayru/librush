@@ -2643,6 +2643,32 @@ static void ensureAccelerationStructureResources(
 	}
 }
 
+static MTLAccelerationStructureInstanceOptions convertInstanceFlags(GfxRayTracingInstanceFlags flags)
+{
+	MTLAccelerationStructureInstanceOptions result = MTLAccelerationStructureInstanceOptionNone;
+	if (!!(flags & GfxRayTracingInstanceFlags::TriangleCullDisable))
+	{
+		result |= MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+	}
+
+	if (!!(flags & GfxRayTracingInstanceFlags::TriangleFlipFacing))
+	{
+		result |= MTLAccelerationStructureInstanceOptionTriangleFrontFacingWindingCounterClockwise;
+	}
+
+	if (!!(flags & GfxRayTracingInstanceFlags::ForceOpaque))
+	{
+		result |= MTLAccelerationStructureInstanceOptionOpaque;
+	}
+
+	if (!!(flags & GfxRayTracingInstanceFlags::ForceNonOpaque))
+	{
+		result |= MTLAccelerationStructureInstanceOptionNonOpaque;
+	}
+
+	return result;
+}
+
 static void convertInstanceTransform(const float* rowMajor3x4, MTLPackedFloat4x3& outMatrix)
 {
 	// Convert row-major 3x4 (Vulkan-style) to column-major 4x3 (Metal).
@@ -2825,7 +2851,7 @@ void Gfx_BuildAccelerationStructure(GfxContext* ctx, GfxAccelerationStructureArg
 		MTLAccelerationStructureUserIDInstanceDescriptor& dst = instances[i];
 			memset(&dst, 0, sizeof(dst));
 			convertInstanceTransform(srcInstances[i].transform, dst.transformationMatrix);
-			dst.options = MTLAccelerationStructureInstanceOptionNone;
+			dst.options = convertInstanceFlags(srcInstances[i].getFlags());
 			dst.mask = srcInstances[i].instanceMask;
 			dst.intersectionFunctionTableOffset = srcInstances[i].instanceContributionToHitGroupIndex;
 			dst.accelerationStructureIndex = accelIndex;
