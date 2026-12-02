@@ -7651,7 +7651,8 @@ GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPi
 		sbtBufferSize = alignCeilingPow2(sbtBufferSize + handleSize * missShaderCount, shaderGroupBaseAlignment);
 	}
 
-	if (result.closestHit != VK_NULL_HANDLE)
+	const bool hasHitGroup = result.closestHit != VK_NULL_HANDLE || result.anyHit != VK_NULL_HANDLE;
+	if (hasHitGroup)
 	{
 		result.hitGroupOffset = sbtBufferSize;
 
@@ -7659,26 +7660,38 @@ GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPi
 		group.type                                = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 
 		group.generalShader      = VK_SHADER_UNUSED_KHR;
-		group.closestHitShader   = u32(shaderStages.size());
+		group.closestHitShader   = VK_SHADER_UNUSED_KHR;
 		group.anyHitShader       = VK_SHADER_UNUSED_KHR;
 		group.intersectionShader = VK_SHADER_UNUSED_KHR;
+
+		if (result.closestHit != VK_NULL_HANDLE)
+		{
+			group.closestHitShader = u32(shaderStages.size());
+
+			VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+			stage.stage                           = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+			stage.module                          = result.closestHit;
+			stage.pName                           = "main";
+			shaderStages.pushBack(stage);
+		}
+
+		if (result.anyHit != VK_NULL_HANDLE)
+		{
+			group.anyHitShader = u32(shaderStages.size());
+
+			VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+			stage.stage                           = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+			stage.module                          = result.anyHit;
+			stage.pName                           = "main";
+			shaderStages.pushBack(stage);
+		}
 
 		hitGroupIndex = (u32)shaderGroups.size();
 		shaderGroups.pushBack(group);
 
-		VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-		stage.stage                           = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
-		stage.module                          = result.closestHit;
-		stage.pName                           = "main";
-
-		shaderStages.pushBack(stage);
-
 		const u32 hitShaderCount = 1;
 		sbtBufferSize = alignCeilingPow2(sbtBufferSize + handleSize * hitShaderCount, shaderGroupBaseAlignment);
 	}
-
-	RUSH_ASSERT_MSG(result.anyHit == VK_NULL_HANDLE, "Any hit shaders are not implemented");
-	// FIXME: support any-hit shaders in ray tracing pipeline.
 
 	VkRayTracingPipelineCreateInfoKHR createInfo = {VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
 
@@ -7714,7 +7727,7 @@ GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPi
 		    result.shaderHandles.data() + result.missOffset));
 	}
 
-	if (result.closestHit != VK_NULL_HANDLE)
+	if (hasHitGroup)
 	{
 		V(vkGetRayTracingShaderGroupHandlesKHR(g_vulkanDevice, result.pipeline, hitGroupIndex, 1, handleSize,
 		    result.shaderHandles.data() + result.hitGroupOffset));
