@@ -168,6 +168,8 @@ struct DescriptorSetVK : GfxResourceBase
 	VkDescriptorSetLayout    layout = VK_NULL_HANDLE; // lifetime managed by device
 	VkDescriptorSet          native = VK_NULL_HANDLE;
 	DescriptorPoolVK*        pool = nullptr;
+	DynamicArray<GfxRef<GfxTexture>> textures;
+	DynamicArray<GfxRef<GfxTexture>> storageImages;
 
 	void destroy();
 };
@@ -569,6 +571,7 @@ public:
 
 	u32 m_uniqueResourceCounter = 1;
 	u32 m_frameCount            = 0;
+	u64 m_imageLayoutChanges    = 0;
 
 	GfxStats m_stats;
 
@@ -772,6 +775,7 @@ public:
 	void addBufferBarrier(GfxBuffer h, VkAccessFlagBits srcAccess, VkAccessFlagBits dstAccess,
 	    VkPipelineStageFlagBits srcStage, VkPipelineStageFlagBits dstStage);
 	void flushBarriers();
+	void transitionDescriptorSetImages(DescriptorSetVK& ds, bool rebound);
 
 	void beginRenderPass(const GfxPassDesc& desc);
 	void endRenderPass();
@@ -865,6 +869,7 @@ public:
 	u64 m_validStorageImageMask     = 0;
 	u64 m_defaultSetDataGeneration  = 0;
 	u32 m_defaultSetDataStorageImageCount = 0;
+	u64 m_checkedImageLayoutChanges = ~0ull;
 
 	VkDescriptorSetLayout m_currentDescriptorSetLayout = VK_NULL_HANDLE;
 	VkBuffer              m_currentDescriptorSetConstantBuffers[MaxConstantBuffers] = {};

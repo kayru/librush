@@ -2934,6 +2934,11 @@ VkImageLayout GfxContext::addImageBarrier(VkImage image,
 		return nextLayout;
 	}
 
+	if (currentLayout != nextLayout)
+	{
+		++m_device->m_imageLayoutChanges;
+	}
+
 	for (const VkImageMemoryBarrier& imageBarrier : m_pendingBarriers.imageBarriers)
 	{
 		if (imageBarrier.image == image)
@@ -3762,6 +3767,20 @@ void GfxContext::applyState()
 
 	VkDescriptorSet descriptorSets[MaxDescriptorSets];
 	u32             descriptorSetMask = 0;
+
+	const bool rebound = (m_dirtyState & DirtyStateFlag_DescriptorSet) != 0;
+	if (rebound || m_checkedImageLayoutChanges != m_device->m_imageLayoutChanges)
+	{
+		const u32 firstDescriptorSet = bindingDesc.useDefaultDescriptorSet ? 1 : 0;
+		for (u32 i = firstDescriptorSet; i < u32(pipelineBase.setLayouts.currentSize); ++i)
+		{
+			if (m_pending.descriptorSets[i].valid())
+			{
+				transitionDescriptorSetImages(m_device->m_resources.descriptorSets[m_pending.descriptorSets[i]], rebound);
+			}
+		}
+		m_checkedImageLayoutChanges = m_device->m_imageLayoutChanges;
+	}
 
 	if (m_dirtyState & DirtyStateFlag_DescriptorSet)
 	{
@@ -5367,10 +5386,54 @@ void Gfx_UpdateDescriptorSet(GfxDescriptorSetArg d,
 	    constantBuffers, samplers, textures, storageImages, storageBuffers,
 	    accelStructures
 	);
+
+	ds.textures.resize(ds.desc.textures);
+	for (u32 i = 0; i < ds.desc.textures; ++i)
+	{
+		ds.textures[i].retain(textures[i]);
+	}
+
+	ds.storageImages.resize(ds.desc.rwImages);
+	for (u32 i = 0; i < ds.desc.rwImages; ++i)
+	{
+		ds.storageImages[i].retain(storageImages[i]);
+	}
+}
+
+void GfxContext::transitionDescriptorSetImages(DescriptorSetVK& ds, bool rebound)
+{
+	for (const GfxRef<GfxTexture>& ref : ds.textures)
+	{
+		TextureVK& texture = m_device->m_resources.textures[ref.get()];
+		VkImageLayout targetLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		for (const GfxRef<GfxTexture>& storageImage : ds.storageImages)
+		{
+			if (storageImage == ref)
+			{
+				targetLayout = VK_IMAGE_LAYOUT_GENERAL;
+			}
+		}
+
+		if (texture.currentLayout != targetLayout)
+		{
+			VkImageSubresourceRange subresourceRange = {texture.aspectFlags, 0, texture.desc.mips, 0, 1};
+			texture.currentLayout =
+			    addImageBarrier(texture.image, texture.currentLayout, targetLayout, &subresourceRange);
+		}
+	}
+
+	for (const GfxRef<GfxTexture>& ref : ds.storageImages)
+	{
+		TextureVK& texture = m_device->m_resources.textures[ref.get()];
+		texture.currentLayout =
+		    addImageBarrier(texture.image, texture.currentLayout, VK_IMAGE_LAYOUT_GENERAL, nullptr, rebound);
+	}
 }
 
 void DescriptorSetVK::destroy()
 {
+	textures.clear();
+	storageImages.clear();
 	if (pool)
 	{
 		enqueueDestroy(pool);
