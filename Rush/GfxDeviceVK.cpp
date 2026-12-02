@@ -704,7 +704,8 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 		m_physicalDeviceFeatures2.pNext = &m_physicalDeviceDescriptorIndexingFeatures;
 	}
 	m_physicalDeviceDescriptorIndexingFeatures.pNext = &m_bufferDeviceAddressFeatures;
-	m_bufferDeviceAddressFeatures.pNext = &m_shaderDrawParametersFeatures;
+	m_bufferDeviceAddressFeatures.pNext = &m_scalarBlockLayoutFeatures;
+	m_scalarBlockLayoutFeatures.pNext = &m_shaderDrawParametersFeatures;
 	m_shaderDrawParametersFeatures.pNext = &m_timelineSemaphoreFeatures;
 	m_timelineSemaphoreFeatures.pNext = &m_hostQueryResetFeatures;
 	m_hostQueryResetFeatures.pNext = nullptr;
@@ -1191,6 +1192,7 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 	m_caps.descriptorIndexing = 
 		!!m_physicalDeviceDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount &&
 		!!m_physicalDeviceDescriptorIndexingFeatures.shaderSampledImageArrayNonUniformIndexing;
+	m_caps.scalarBlockLayout = !!m_scalarBlockLayoutFeatures.scalarBlockLayout;
 
 	const u32 requiredSubgroupOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
 	                                       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |

@@ -186,6 +186,7 @@ struct GfxCapability
 	bool        sampleLocations      = false;
 	bool        pushConstants        = false;
 	bool        descriptorIndexing   = false;
+	bool        scalarBlockLayout    = false;
 
 	bool explicitVertexParameterAMD  = false;
 

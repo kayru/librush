@@ -284,6 +284,7 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 	m_caps.debugMarkers = true;
 	m_caps.constantBufferAlignment = 256;
 	m_caps.pushConstants = true;
+	m_caps.scalarBlockLayout = true;
 	m_caps.instancing = true;
 	m_caps.drawIndirect = true;
 	m_caps.dispatchIndirect = true;
