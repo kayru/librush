@@ -1252,6 +1252,33 @@ struct GfxImageRegion
 	Tuple3u size       = {};  // {0,0,0} = full mip extent
 };
 
+struct GfxClearValue
+{
+	u32   color[4] = {};
+	float depth    = 0.0f;
+	u8    stencil  = 0;
+
+	static GfxClearValue fromColor(float r, float g, float b, float a)
+	{
+		GfxClearValue result;
+		const float channels[4] = {r, g, b, a};
+		std::memcpy(result.color, channels, sizeof(channels));
+		return result;
+	}
+
+	static GfxClearValue fromUint(u32 value) { return GfxClearValue{{value, value, value, value}}; }
+
+	static GfxClearValue fromDepthStencil(float depth, u8 stencil)
+	{
+		GfxClearValue result;
+		result.depth   = depth;
+		result.stencil = stencil;
+		return result;
+	}
+};
+
+inline constexpr u8 GfxPoisonByte = 0xFF;
+
 struct GfxImageCopyInfo
 {
 	u32 bytesPerRow = 0;  // actual row pitch used (may include padding)

@@ -920,7 +920,6 @@ public:
 	VkDevice m_vulkanDevice = VK_NULL_HANDLE;
 };
 
-void Gfx_vkFillBuffer(GfxContext* ctx, GfxBuffer h, u32 value);
 
 void Gfx_vkBufferMemoryBarrier(GfxContext* ctx, GfxBuffer h, VkAccessFlagBits srcAccess, VkAccessFlagBits dstAccess,
     VkPipelineStageFlagBits srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

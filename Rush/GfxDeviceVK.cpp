@@ -2931,6 +2931,58 @@ void GfxContext::submit(VkQueue queue, VkSemaphore timelineSemaphore, u64 timeli
 	V(vkQueueSubmit(queue, 1, &submitInfo, m_fence));
 }
 
+static VkImageSubresourceRange fullSubresourceRange(const TextureVK& texture)
+{
+	return {texture.aspectFlags, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+}
+
+static VkImageAspectFlags copyAspect(const TextureVK& texture)
+{
+	return (texture.aspectFlags & VK_IMAGE_ASPECT_DEPTH_BIT) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
+	                                                         : VkImageAspectFlags(texture.aspectFlags);
+}
+
+static Tuple3u mipExtent(const GfxTextureDesc& desc, u32 mip)
+{
+	const u32 depth = desc.type == TextureType::Tex3D ? max<u32>(1, desc.depth >> mip) : 1;
+	return {max<u32>(1, desc.width >> mip), max<u32>(1, desc.height >> mip), depth};
+}
+
+static Tuple3u regionExtent(const GfxTextureDesc& desc, const GfxImageRegion& region)
+{
+	const Tuple3u size = region.size;
+	return size.x == 0 && size.y == 0 && size.z == 0 ? mipExtent(desc, region.mipLevel) : size;
+}
+
+struct TexelBlock
+{
+	u32 side  = 1;
+	u32 bytes = 0;
+};
+
+static TexelBlock texelBlock(GfxFormat format)
+{
+	const u32 bitsPerPixel = getBitsPerPixel(format);
+	return isGfxFormatBlockCompressed(format) ? TexelBlock{4, 16 * bitsPerPixel / 8} : TexelBlock{1, bitsPerPixel / 8};
+}
+
+static u64 regionBytes(GfxFormat format, Tuple3u size)
+{
+	const TexelBlock block = texelBlock(format);
+	return u64(divUp(size.x, block.side)) * block.bytes * divUp(size.y, block.side) * size.z;
+}
+
+static MemoryBlockVK allocTransferStaging(u64 size, u32 texelBytes)
+{
+	const u64 alignment = texelBytes % 4 == 0 ? texelBytes : 4;
+	MemoryBlockVK block = g_device->m_transientHostAllocator.alloc(size + alignment, 16);
+	const u64     skip  = alignCeiling(block.offset, alignment) - block.offset;
+	block.offset += skip;
+	block.mappedBuffer = offsetPtr(block.mappedBuffer, size_t(skip));
+	block.size         = size;
+	return block;
+}
+
 VkImageLayout GfxContext::addImageBarrier(VkImage image,
 	VkImageLayout currentLayout, VkImageLayout nextLayout,
     VkImageSubresourceRange* subresourceRange, bool force)
@@ -2953,10 +3005,8 @@ VkImageLayout GfxContext::addImageBarrier(VkImage image,
 		}
 	}
 
-	// TODO: track subresource states
-	// TODO: initialize default subresource range to cover entire image
-	// FIXME: default range only covers one mip/layer; callers without explicit range can miss subresources.
-	VkImageSubresourceRange defaultSubresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	VkImageSubresourceRange defaultSubresourceRange = {
+	    VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 
 	VkImageMemoryBarrier barrierDesc = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 	barrierDesc.srcAccessMask        = 0;
@@ -3140,9 +3190,7 @@ void GfxContext::beginRenderPass(const GfxPassDesc& desc)
 		m_currentRenderRect.extent.width  = min(m_currentRenderRect.extent.width, texture.desc.width);
 		m_currentRenderRect.extent.height = min(m_currentRenderRect.extent.height, texture.desc.height);
 
-		// TODO: track subresource states
-		// TODO: initialize default subresource range to cover entire image
-		VkImageSubresourceRange subresourceRange = {texture.aspectFlags, 0, texture.desc.mips, 0, 1};
+		VkImageSubresourceRange subresourceRange = fullSubresourceRange(texture);
 
 		texture.currentLayout = addImageBarrier(
 		    texture.image, texture.currentLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, &subresourceRange);
@@ -3163,7 +3211,6 @@ void GfxContext::beginRenderPass(const GfxPassDesc& desc)
 			colorSampleCount                  = texture.desc.samples;
 			m_currentRenderRect.extent.width  = min(m_currentRenderRect.extent.width, texture.desc.width);
 			m_currentRenderRect.extent.height = min(m_currentRenderRect.extent.height, texture.desc.height);
-			// FIXME: addImageBarrier defaults to a 1x1 subresource range; mip/array RTs need full range.
 			texture.currentLayout =
 			    addImageBarrier(texture.image, texture.currentLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 			if (shouldClearColor)
@@ -3248,8 +3295,8 @@ void GfxContext::resolveImage(GfxTextureArg src, GfxTextureArg dst)
 	VkImage       dstImage       = dstTexture.image;
 	VkImageLayout dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-	VkImageSubresourceRange srcRange = {srcTexture.aspectFlags, 0, srcTexture.desc.mips, 0, 1};
-	VkImageSubresourceRange dstRange = {dstTexture.aspectFlags, 0, dstTexture.desc.mips, 0, 1};
+	VkImageSubresourceRange srcRange = fullSubresourceRange(srcTexture);
+	VkImageSubresourceRange dstRange = fullSubresourceRange(dstTexture);
 
 	srcTexture.currentLayout = addImageBarrier(srcTexture.image, srcTexture.currentLayout, srcImageLayout, &srcRange);
 	dstTexture.currentLayout = addImageBarrier(dstTexture.image, dstTexture.currentLayout, dstImageLayout, &dstRange);
@@ -3850,8 +3897,7 @@ void GfxContext::applyState()
 			        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 			if (texture.currentLayout != targetLayout)
 			{
-				VkImageSubresourceRange subresourceRange = {
-				    texture.aspectFlags, 0, texture.desc.mips, 0, 1}; // TODO: track subresource states
+				VkImageSubresourceRange subresourceRange = fullSubresourceRange(texture);
 				texture.currentLayout =
 				    addImageBarrier(texture.image, texture.currentLayout, targetLayout, &subresourceRange);
 			}
@@ -5959,6 +6005,47 @@ inline u32 getTextureArrayLayerCount(const GfxTextureDesc& desc)
 	}
 }
 
+static void poisonTexture(TextureVK& texture)
+{
+	const GfxTextureDesc& desc   = texture.desc;
+	const u32             layers = getTextureArrayLayerCount(desc);
+	const Tuple3u         size   = mipExtent(desc, 0);
+
+	const MemoryBlockVK staging =
+	    allocTransferStaging(regionBytes(desc.format, {size.x, size.y, 1}), texelBlock(desc.format).bytes);
+	memset(staging.mappedBuffer, GfxPoisonByte, size_t(staging.size));
+
+	DynamicArray<VkBufferImageCopy> copies;
+	for (u32 mip = 0; mip < desc.mips; ++mip)
+	{
+		const Tuple3u extent = mipExtent(desc, mip);
+		for (u32 layer = 0; layer < layers; ++layer)
+		{
+			for (u32 z = 0; z < extent.z; ++z)
+			{
+				VkBufferImageCopy copy = {};
+				copy.bufferOffset      = staging.offset;
+				copy.imageSubresource  = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+				copy.imageOffset       = {0, 0, s32(z)};
+				copy.imageExtent       = {extent.x, extent.y, 1};
+				copies.emplace(copy);
+			}
+		}
+	}
+
+	GfxContext*             uploadContext = getUploadContext();
+	VkImageSubresourceRange range         = fullSubresourceRange(texture);
+	uploadContext->addImageBarrier(texture.image, texture.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &range);
+	uploadContext->flushBarriers();
+	vkCmdCopyBufferToImage(uploadContext->m_commandBuffer, staging.buffer, texture.image,
+	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(copies.size()), copies.data());
+
+	const VkImageLayout layout = !!(desc.usage & GfxUsageFlags::ShaderResource) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	                                                                           : VK_IMAGE_LAYOUT_GENERAL;
+	texture.currentLayout =
+	    uploadContext->addImageBarrier(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layout, &range);
+}
+
 TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* data, u32 count, const void* pixels)
 {
 	const bool isDepthBuffer  = !!(desc.usage & GfxUsageFlags::DepthStencil);
@@ -5966,7 +6053,7 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 	const bool isStorageImage = !!(desc.usage & GfxUsageFlags::StorageImage);
 
 	RUSH_ASSERT(!isDepthBuffer || (getGfxFormatComponent(desc.format) & GfxFormatComponent_Depth));
-	RUSH_ASSERT(data || isDepthBuffer || isRenderTarget || isStorageImage);
+	RUSH_ASSERT(data || isDepthBuffer || isRenderTarget || isStorageImage || !!(desc.usage & GfxUsageFlags::TransferDst));
 	RUSH_ASSERT(desc.type == TextureType::Tex2D || desc.type == TextureType::TexCube || desc.type == TextureType::Tex3D);
 	RUSH_ASSERT(desc.mips != 0);
 	RUSH_ASSERT(desc.width != 0);
@@ -6057,7 +6144,9 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 		imageCreateInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	}
 
-	if (data)
+	const bool poison = !data && g_device->m_cfg.poisonResources && desc.samples <= 1 && !isGfxFormatDepth(desc.format)
+	                    && !isGfxFormatStencil(desc.format);
+	if (data || poison)
 	{
 		imageCreateInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	}
@@ -6167,6 +6256,10 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			&subresourceRange);
 	}
+	else if (poison)
+	{
+		poisonTexture(res);
+	}
 
 	return res;
 }
@@ -6184,7 +6277,8 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, VkImage image, VkImageLa
 
 	res.currentLayout = initialLayout;
 
-	u32 aspectFlags = aspectFlagsFromFormat(desc.format); // TODO: calculate from usage instead of just format
+	const u32 aspectFlags = aspectFlagsFromFormat(desc.format);
+	res.aspectFlags       = aspectFlags;
 
 	VkImageViewCreateInfo viewCreateInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 	viewCreateInfo.image                 = res.image;
@@ -6415,6 +6509,18 @@ static BufferVK createBuffer(const GfxBufferDesc& desc, const void* data)
 
 		res.lastUpdateFrame = g_device->m_frameCount;
 	}
+	else if (isStatic && g_device->m_cfg.poisonResources && res.info.range != 0)
+	{
+		if (res.allocation.mapped && !res.mappedNonCoherent)
+		{
+			memset(res.allocation.mapped, GfxPoisonByte, size_t(res.info.range));
+		}
+		else
+		{
+			const u32 bits = GfxPoisonByte * 0x01010101u;
+			vkCmdFillBuffer(getUploadContext()->m_commandBuffer, res.info.buffer, 0, VK_WHOLE_SIZE, bits);
+		}
+	}
 
 	if (needDeviceAddress && res.allocation.memory)
 	{
@@ -6447,15 +6553,6 @@ GfxOwn<GfxBuffer> Gfx_CreateBuffer(const GfxBufferDesc& desc, const void* data)
 
 void Gfx_vkFlushBarriers(GfxContext* ctx) { ctx->flushBarriers(); }
 
-void Gfx_vkFillBuffer(GfxContext* ctx, GfxBuffer h, u32 value)
-{
-	auto& buffer = g_device->m_resources.buffers[h];
-	validateBufferUse(buffer, true);
-
-	vkCmdFillBuffer(ctx->m_commandBuffer, buffer.info.buffer, buffer.info.offset, buffer.info.range, value);
-	++ctx->m_workSerial;
-}
-
 void Gfx_FlushBarriers(GfxContext* ctx)
 {
 	ctx->flushBarriers();
@@ -6468,7 +6565,8 @@ void Gfx_AddFullPipelineBarrier(GfxContext* ctx)
 
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-	                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+	                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+	                        VK_ACCESS_TRANSFER_WRITE_BIT;
 
 	// Attachment and vertex input accesses are not valid on compute and transfer queues
 	if (ctx->m_type == GfxContextType::Graphics)
@@ -7141,22 +7239,16 @@ GfxImageCopyInfo Gfx_CopyTextureToBuffer(
 	const TextureVK& srcTex  = g_device->m_resources.textures[src];
 	const BufferVK&  dstBuf  = g_device->m_resources.buffers[dst];
 
-	Tuple3u copySize = srcRegion.size;
-	if (copySize.x == 0 && copySize.y == 0 && copySize.z == 0)
-	{
-		copySize.x = max<u32>(1, srcTex.desc.width >> srcRegion.mipLevel);
-		copySize.y = max<u32>(1, srcTex.desc.height >> srcRegion.mipLevel);
-		copySize.z = max<u32>(1, srcTex.desc.depth >> srcRegion.mipLevel);
-	}
+	const Tuple3u copySize = regionExtent(srcTex.desc, srcRegion);
 
 	const GfxImageCopyInfo info = Gfx_GetImageCopyInfo(srcTex.desc.format, copySize);
 
 	VkBufferImageCopy region;
-	region.bufferOffset      = dstOffset;
+	region.bufferOffset      = dstBuf.info.offset + dstOffset;
 	region.bufferRowLength   = 0;
 	region.bufferImageHeight = 0;
 	region.imageSubresource  = VkImageSubresourceLayers{
-	    VK_IMAGE_ASPECT_COLOR_BIT, srcRegion.mipLevel, srcRegion.arrayLayer, 1};
+	    copyAspect(srcTex), srcRegion.mipLevel, srcRegion.arrayLayer, 1};
 	region.imageOffset = VkOffset3D{
 	    static_cast<s32>(srcRegion.offset.x),
 	    static_cast<s32>(srcRegion.offset.y),
@@ -7171,6 +7263,207 @@ GfxImageCopyInfo Gfx_CopyTextureToBuffer(
 	++ctx->m_workSerial;
 
 	return info;
+}
+
+static bool hasTransferUsage(const GfxTextureDesc& desc, GfxUsageFlags usage, const char* call)
+{
+	if (!(desc.usage & usage))
+	{
+		RUSH_LOG_ERROR("%s: texture '%s' has no %s usage", call, desc.debugName ? desc.debugName : "<unnamed>",
+		    usage == GfxUsageFlags::TransferDst ? "TransferDst" : "TransferSrc");
+		return false;
+	}
+	return true;
+}
+
+static u64 bufferRange(const BufferVK& buffer, u64 offset, u64 size, const char* call)
+{
+	validateBufferUse(buffer, true);
+	const u64 length = buffer.info.range;
+	const u64 result = size ? size : (offset < length ? length - offset : 0);
+	if (offset > length || result > length - offset || result == 0)
+	{
+		RUSH_LOG_ERROR("%s: range %llu+%llu outside buffer '%s' of %llu bytes", call, (unsigned long long)offset,
+		    (unsigned long long)size, buffer.desc.debugName ? buffer.desc.debugName : "<unnamed>",
+		    (unsigned long long)length);
+		return 0;
+	}
+	return result;
+}
+
+static void transitionForTransfer(GfxContext* ctx, TextureVK& texture, VkImageLayout layout)
+{
+	VkImageSubresourceRange range = fullSubresourceRange(texture);
+	const bool force = layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	texture.currentLayout = ctx->addImageBarrier(texture.image, texture.currentLayout, layout, &range, force);
+	ctx->flushBarriers();
+}
+
+void Gfx_FillBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, u64 size, u32 value)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive);
+	const BufferVK& buffer = g_device->m_resources.buffers[h];
+	const u64       range  = bufferRange(buffer, offset, size, "Gfx_FillBuffer");
+	if (range == 0)
+	{
+		return;
+	}
+
+	RUSH_ASSERT(offset % 4 == 0 && range % 4 == 0);
+	ctx->flushBarriers();
+	vkCmdFillBuffer(ctx->m_commandBuffer, buffer.info.buffer, buffer.info.offset + offset, range, value);
+	++ctx->m_workSerial;
+}
+
+void Gfx_CopyBuffer(GfxContext* ctx, GfxBufferArg src, u64 srcOffset, GfxBufferArg dst, u64 dstOffset, u64 size)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive);
+	const BufferVK& srcBuffer = g_device->m_resources.buffers[src];
+	const BufferVK& dstBuffer = g_device->m_resources.buffers[dst];
+	const u64       range     = bufferRange(srcBuffer, srcOffset, size, "Gfx_CopyBuffer");
+	if (range == 0 || bufferRange(dstBuffer, dstOffset, range, "Gfx_CopyBuffer") == 0)
+	{
+		return;
+	}
+
+	if (GfxBuffer(src) == GfxBuffer(dst) && srcOffset < dstOffset + range && dstOffset < srcOffset + range)
+	{
+		RUSH_LOG_ERROR("Gfx_CopyBuffer: source and destination ranges overlap");
+		return;
+	}
+
+	VkBufferCopy region = {};
+	region.srcOffset    = srcBuffer.info.offset + srcOffset;
+	region.dstOffset    = dstBuffer.info.offset + dstOffset;
+	region.size         = range;
+	ctx->flushBarriers();
+	vkCmdCopyBuffer(ctx->m_commandBuffer, srcBuffer.info.buffer, dstBuffer.info.buffer, 1, &region);
+	++ctx->m_workSerial;
+}
+
+void Gfx_WriteBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, const void* data, u64 size)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive);
+	const BufferVK& buffer = g_device->m_resources.buffers[h];
+	if (!!(buffer.desc.flags & GfxBufferFlags::Transient))
+	{
+		RUSH_LOG_ERROR("Gfx_WriteBuffer: buffer '%s' is Transient", buffer.desc.debugName ? buffer.desc.debugName : "<unnamed>");
+		return;
+	}
+
+	if (size == 0 || bufferRange(buffer, offset, size, "Gfx_WriteBuffer") == 0)
+	{
+		return;
+	}
+
+	const MemoryBlockVK staging = g_device->m_transientHostAllocator.alloc(size, 16);
+	memcpy(staging.mappedBuffer, data, size_t(size));
+
+	VkBufferCopy region = {};
+	region.srcOffset    = staging.offset;
+	region.dstOffset    = buffer.info.offset + offset;
+	region.size         = size;
+	ctx->flushBarriers();
+	vkCmdCopyBuffer(ctx->m_commandBuffer, staging.buffer, buffer.info.buffer, 1, &region);
+	++ctx->m_workSerial;
+}
+
+void Gfx_ClearTexture(GfxContext* ctx, GfxTextureArg h, const GfxClearValue& value)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive && ctx->m_type != GfxContextType::Transfer);
+	TextureVK& texture = g_device->m_resources.textures[h];
+	if (!hasTransferUsage(texture.desc, GfxUsageFlags::TransferDst, "Gfx_ClearTexture"))
+	{
+		return;
+	}
+
+	if (isGfxFormatBlockCompressed(texture.desc.format))
+	{
+		RUSH_LOG_ERROR("Gfx_ClearTexture: compressed formats cannot be cleared");
+		return;
+	}
+
+	transitionForTransfer(ctx, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	const VkImageSubresourceRange range = fullSubresourceRange(texture);
+	if (texture.aspectFlags & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+	{
+		const VkClearDepthStencilValue clear = {value.depth, value.stencil};
+		vkCmdClearDepthStencilImage(
+		    ctx->m_commandBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+	}
+	else
+	{
+		VkClearColorValue clear;
+		memcpy(clear.uint32, value.color, sizeof(value.color));
+		vkCmdClearColorImage(ctx->m_commandBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+	}
+	++ctx->m_workSerial;
+}
+
+void Gfx_CopyTexture(GfxContext* ctx, GfxTextureArg src, const GfxImageRegion& srcRegion, GfxTextureArg dst,
+    const GfxImageRegion& dstRegion)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive);
+	if (GfxTexture(src) == GfxTexture(dst))
+	{
+		RUSH_LOG_ERROR("Gfx_CopyTexture: source and destination are the same texture");
+		return;
+	}
+
+	TextureVK& srcTexture = g_device->m_resources.textures[src];
+	TextureVK& dstTexture = g_device->m_resources.textures[dst];
+	if (!hasTransferUsage(srcTexture.desc, GfxUsageFlags::TransferSrc, "Gfx_CopyTexture")
+	    || !hasTransferUsage(dstTexture.desc, GfxUsageFlags::TransferDst, "Gfx_CopyTexture"))
+	{
+		return;
+	}
+
+	const Tuple3u size = regionExtent(srcTexture.desc, srcRegion);
+	transitionForTransfer(ctx, srcTexture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	transitionForTransfer(ctx, dstTexture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	VkImageCopy region    = {};
+	region.srcSubresource = {srcTexture.aspectFlags, srcRegion.mipLevel, srcRegion.arrayLayer, 1};
+	region.srcOffset      = {s32(srcRegion.offset.x), s32(srcRegion.offset.y), s32(srcRegion.offset.z)};
+	region.dstSubresource = {dstTexture.aspectFlags, dstRegion.mipLevel, dstRegion.arrayLayer, 1};
+	region.dstOffset      = {s32(dstRegion.offset.x), s32(dstRegion.offset.y), s32(dstRegion.offset.z)};
+	region.extent         = {size.x, size.y, size.z};
+	vkCmdCopyImage(ctx->m_commandBuffer, srcTexture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstTexture.image,
+	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	++ctx->m_workSerial;
+}
+
+void Gfx_UpdateTexture(GfxContext* ctx, GfxTextureArg h, const GfxImageRegion& region, const void* texels, u32 bytesPerRow)
+{
+	RUSH_ASSERT(!ctx->m_isRenderPassActive);
+	TextureVK& texture = g_device->m_resources.textures[h];
+	if (!hasTransferUsage(texture.desc, GfxUsageFlags::TransferDst, "Gfx_UpdateTexture"))
+	{
+		return;
+	}
+
+	const Tuple3u    size     = regionExtent(texture.desc, region);
+	const TexelBlock block    = texelBlock(texture.desc.format);
+	const u32        rowBytes = divUp(size.x, block.side) * block.bytes;
+	const u32        rows     = divUp(size.y, block.side) * size.z;
+	const u32        srcPitch = bytesPerRow ? bytesPerRow : rowBytes;
+
+	const MemoryBlockVK staging = allocTransferStaging(u64(rowBytes) * rows, block.bytes);
+	for (u32 row = 0; row < rows; ++row)
+	{
+		memcpy(offsetPtr(staging.mappedBuffer, size_t(row) * rowBytes),
+		    static_cast<const u8*>(texels) + size_t(row) * srcPitch, rowBytes);
+	}
+
+	transitionForTransfer(ctx, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	VkBufferImageCopy copy = {};
+	copy.bufferOffset      = staging.offset;
+	copy.imageSubresource  = {copyAspect(texture), region.mipLevel, region.arrayLayer, 1};
+	copy.imageOffset       = {s32(region.offset.x), s32(region.offset.y), s32(region.offset.z)};
+	copy.imageExtent       = {size.x, size.y, size.z};
+	vkCmdCopyBufferToImage(ctx->m_commandBuffer, staging.buffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	++ctx->m_workSerial;
 }
 
 void Gfx_Dispatch(GfxContext* rc, u32 sizeX, u32 sizeY, u32 sizeZ)

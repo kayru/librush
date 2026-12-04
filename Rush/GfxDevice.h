@@ -153,6 +153,7 @@ struct GfxConfig
 		minimizeLatency  = cfg.minimizeLatency;
 		headless         = cfg.headless;
 		timingLevel      = cfg.timingLevel;
+		poisonResources  = cfg.gpuPoison;
 	}
 
 	u32  backBufferWidth  = 640;
@@ -163,6 +164,8 @@ struct GfxConfig
 	bool warp             = false;
 	bool minimizeLatency  = false;
 	bool headless         = false;
+
+	bool poisonResources  = false;
 
 	GfxTimingLevel timingLevel = GfxTimingLevel::Frame;
 	GfxOutputMode  outputMode  = GfxOutputMode::SDR;
@@ -466,6 +469,15 @@ GfxImageCopyInfo Gfx_CopyTextureToBuffer(
     const GfxImageRegion& srcRegion,
     GfxBufferArg          dst,
     u64                   dstOffset = 0);
+
+void Gfx_FillBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, u64 size, u32 value);
+void Gfx_CopyBuffer(GfxContext* ctx, GfxBufferArg src, u64 srcOffset, GfxBufferArg dst, u64 dstOffset, u64 size);
+void Gfx_WriteBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, const void* data, u64 size);
+void Gfx_ClearTexture(GfxContext* ctx, GfxTextureArg h, const GfxClearValue& value);
+void Gfx_CopyTexture(GfxContext* ctx, GfxTextureArg src, const GfxImageRegion& srcRegion, GfxTextureArg dst,
+    const GfxImageRegion& dstRegion);
+void Gfx_UpdateTexture(GfxContext* ctx, GfxTextureArg h, const GfxImageRegion& region, const void* texels,
+    u32 bytesPerRow = 0);
 
 void Gfx_Dispatch(GfxContext* ctx, u32 sizeX, u32 sizeY, u32 sizeZ);
 void Gfx_Dispatch(GfxContext* ctx, u32 sizeX, u32 sizeY, u32 sizeZ, const void* pushConstants, u32 pushConstantsSize);

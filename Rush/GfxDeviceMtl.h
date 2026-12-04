@@ -412,6 +412,14 @@ public:
 
 	UploadAllocation allocateUpload(u64 size, u64 alignment);
 
+	bool                        m_poisonResources     = false;
+	id<MTLCommandBuffer>        m_uploadCommandBuffer = nil;
+	id<MTLBuffer>               m_poisonBuffer        = nil;
+	id<MTLComputePipelineState> m_fillBufferPipeline  = nil;
+
+	id<MTLCommandBuffer> uploadCommandBuffer();
+	void                 flushUploadCommandBuffer();
+
 	DestructionQueue m_pendingDestructionQueue;
 	DynamicArray<DestructionEpoch> m_destructionEpochs;
 

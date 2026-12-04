@@ -72,6 +72,7 @@ static constexpr u32 PushConstantMaxSize = 4096;
 static id<MTLRenderCommandEncoder> createRenderEncoder(MTLRenderPassDescriptor* desc, const char* label, id<MTLFence>& outFence);
 static id<MTLComputeCommandEncoder> createComputeEncoder(id<MTLFence>& outFence);
 static id<MTLBlitCommandEncoder> createBlitEncoder(id<MTLFence>& outFence);
+static void poisonTexture(const TextureMTL& texture);
 static id<MTLAccelerationStructureCommandEncoder> createAccelerationStructureEncoder(id<MTLFence>& outFence);
 template <typename EncoderType> static void endEncoder(EncoderType encoder, id<MTLFence> fence);
 
@@ -238,6 +239,7 @@ static MTLIndexType convertRayTracingIndexType(GfxFormat format)
 GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 {
 	m_headless = cfg.headless || (_window == nullptr);
+	m_poisonResources = cfg.poisonResources;
 
 	m_window = _window;
 	if (m_window)
@@ -1020,8 +1022,32 @@ static void recordInterval(GfxDevice::TimingGpuState& state, id<MTLCommandBuffer
 	}
 }
 
+id<MTLCommandBuffer> GfxDevice::uploadCommandBuffer()
+{
+	if (!m_uploadCommandBuffer)
+	{
+		m_uploadCommandBuffer = [[m_commandQueue commandBuffer] retain];
+	}
+	return m_uploadCommandBuffer;
+}
+
+void GfxDevice::flushUploadCommandBuffer()
+{
+	if (!m_uploadCommandBuffer)
+	{
+		return;
+	}
+
+	id<MTLCommandBuffer> commandBuffer = m_uploadCommandBuffer;
+	m_uploadCommandBuffer = nil;
+	commitCommandBuffer(commandBuffer, "upload");
+	[commandBuffer release];
+}
+
 void GfxDevice::commitCommandBuffer(id<MTLCommandBuffer> commandBuffer, const char* what)
 {
+	flushUploadCommandBuffer();
+
 	std::shared_ptr<TimingGpuState> state;
 	if (TimingFrame* frame = timingFrame())
 	{
@@ -1911,6 +1937,11 @@ TextureMTL TextureMTL::create(const GfxTextureDesc& desc, const GfxTextureData* 
 		textureDescriptor.usage = MTLTextureUsageRenderTarget;
 	}
 
+	if (!!(desc.usage & GfxUsageFlags::TransferDst) && !isGfxFormatBlockCompressed(desc.format))
+	{
+		textureDescriptor.usage |= MTLTextureUsageRenderTarget;
+	}
+
 	if (!!(desc.usage & GfxUsageFlags::ShaderResource))
 	{
 		textureDescriptor.usage |= MTLTextureUsageShaderRead;
@@ -1958,6 +1989,12 @@ TextureMTL TextureMTL::create(const GfxTextureDesc& desc, const GfxTextureData* 
 			withBytes:srcPixels
 			bytesPerRow:rowSizeBytes
 			bytesPerImage:levelSizeBytes];
+	}
+
+	if (result.native && count == 0 && g_device->m_poisonResources && desc.samples <= 1 && !isGfxFormatDepth(desc.format)
+	    && !isGfxFormatStencil(desc.format))
+	{
+		poisonTexture(result);
 	}
 
 	[textureDescriptor release];
@@ -2175,10 +2212,24 @@ GfxOwn<GfxBuffer> Gfx_CreateBuffer(const GfxBufferDesc& desc, const void* data)
 			id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
 			[blit copyFromBuffer:staging sourceOffset:0 toBuffer:res.native destinationOffset:0 size:bufferSize];
 			[blit endEncoding];
+			g_device->flushUploadCommandBuffer();
 			[cmd commit];
 			[cmd waitUntilCompleted];
 			g_device->addCompletedCommandBuffer(cmd);
 			[staging release];
+		}
+		else if (res.native && g_device->m_poisonResources && !(desc.flags & GfxBufferFlags::Transient))
+		{
+			if (void* contents = [res.native contents])
+			{
+				std::memset(contents, GfxPoisonByte, bufferSize);
+			}
+			else
+			{
+				id<MTLBlitCommandEncoder> fill = [g_device->uploadCommandBuffer() blitCommandEncoder];
+				[fill fillBuffer:res.native range:NSMakeRange(0, bufferSize) value:GfxPoisonByte];
+				[fill endEncoding];
+			}
 		}
 	}
 
@@ -2228,6 +2279,7 @@ GfxMappedBuffer Gfx_MapBuffer(GfxBufferArg vb, u32 offset, u32 size)
 		id<MTLBlitCommandEncoder> blit = [syncCommandBuffer blitCommandEncoder];
 		[blit synchronizeResource:buffer.native];
 		[blit endEncoding];
+		g_device->flushUploadCommandBuffer();
 		[syncCommandBuffer commit];
 		[syncCommandBuffer waitUntilCompleted];
 		g_device->addCompletedCommandBuffer(syncCommandBuffer);
@@ -2242,6 +2294,7 @@ GfxMappedBuffer Gfx_MapBuffer(GfxBufferArg vb, u32 offset, u32 size)
 		id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
 		[blit copyFromBuffer:buffer.native sourceOffset:buffer.offset toBuffer:buffer.stagingBuffer destinationOffset:0 size:bufferSize];
 		[blit endEncoding];
+		g_device->flushUploadCommandBuffer();
 		[cmd commit];
 		[cmd waitUntilCompleted];
 		g_device->addCompletedCommandBuffer(cmd);
@@ -3737,6 +3790,392 @@ GfxImageCopyInfo Gfx_CopyTextureToBuffer(
 	endEncoder(blit, fence);
 
 	return info;
+}
+
+static Tuple3u mipExtent(const GfxTextureDesc& desc, u32 mip)
+{
+	const u32 depth = desc.type == TextureType::Tex3D ? max<u32>(1, desc.depth >> mip) : 1;
+	return {max<u32>(1, desc.width >> mip), max<u32>(1, desc.height >> mip), depth};
+}
+
+static Tuple3u regionExtent(const GfxTextureDesc& desc, const GfxImageRegion& region)
+{
+	const Tuple3u size = region.size;
+	return size.x == 0 && size.y == 0 && size.z == 0 ? mipExtent(desc, region.mipLevel) : size;
+}
+
+static u32 blockSide(GfxFormat format) { return isGfxFormatBlockCompressed(format) ? 4 : 1; }
+
+static u32 rowBytes(GfxFormat format, u32 width)
+{
+	const u32 side = blockSide(format);
+	return divUp(width, side) * side * side * getBitsPerPixel(format) / 8;
+}
+
+static u32 textureSlices(const GfxTextureDesc& desc)
+{
+	const u32 faces = isCubeTexture(desc.type) ? 6 : 1;
+	return desc.isArray() ? desc.depth * faces : faces;
+}
+
+static bool hasTransferUsage(const GfxTextureDesc& desc, GfxUsageFlags usage, const char* call)
+{
+	if (!(desc.usage & usage))
+	{
+		Log::error("%s: texture '%s' has no %s usage", call, desc.debugName ? desc.debugName : "<unnamed>",
+		    usage == GfxUsageFlags::TransferDst ? "TransferDst" : "TransferSrc");
+		return false;
+	}
+	return true;
+}
+
+static u64 bufferRange(const BufferMTL& buffer, u64 offset, u64 size, const char* call)
+{
+	const u64 length = buffer.size;
+	const u64 result = size ? size : (offset < length ? length - offset : 0);
+	if (!buffer.native || offset > length || result > length - offset || result == 0)
+	{
+		Log::error("%s: range %llu+%llu outside buffer '%s' of %llu bytes", call, (unsigned long long)offset,
+		    (unsigned long long)size, buffer.desc.debugName ? buffer.desc.debugName : "<unnamed>",
+		    (unsigned long long)length);
+		return 0;
+	}
+	return result;
+}
+
+static void beginTransfer(GfxContext* ctx)
+{
+	RUSH_ASSERT(!ctx->m_commandEncoder);
+	ctx->endComputeEncoder();
+}
+
+static id<MTLComputePipelineState> fillBufferPipeline()
+{
+	if (!g_device->m_fillBufferPipeline)
+	{
+		static const char* source =
+		    "#include <metal_stdlib>\n"
+		    "using namespace metal;\n"
+		    "kernel void fillBuffer(device uint* data [[buffer(0)]], constant uint2& args [[buffer(1)]],\n"
+		    "    uint i [[thread_position_in_grid]])\n"
+		    "{\n"
+		    "    if (i < args.x)\n"
+		    "    {\n"
+		    "        data[i] = args.y;\n"
+		    "    }\n"
+		    "}\n";
+		NSError*       error    = nil;
+		id<MTLLibrary> library  = [g_metalDevice newLibraryWithSource:@(source) options:nil error:&error];
+		id<MTLFunction> function = library ? [library newFunctionWithName:@"fillBuffer"] : nil;
+		if (function)
+		{
+			g_device->m_fillBufferPipeline = [g_metalDevice newComputePipelineStateWithFunction:function error:&error];
+		}
+		if (!g_device->m_fillBufferPipeline)
+		{
+			Log::error("Gfx_FillBuffer: %s", error ? [[error localizedDescription] UTF8String] : "no pipeline");
+		}
+		[function release];
+		[library release];
+	}
+	return g_device->m_fillBufferPipeline;
+}
+
+void Gfx_FillBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, u64 size, u32 value)
+{
+	beginTransfer(ctx);
+	const BufferMTL& buffer = g_device->m_resources.buffers[h];
+	const u64        range  = bufferRange(buffer, offset, size, "Gfx_FillBuffer");
+	if (range == 0)
+	{
+		return;
+	}
+
+	RUSH_ASSERT(offset % 4 == 0 && range % 4 == 0);
+	const u8 byte = u8(value);
+	if (value == byte * 0x01010101u)
+	{
+		id<MTLFence>              fence = nil;
+		id<MTLBlitCommandEncoder> blit  = createBlitEncoder(fence);
+		[blit fillBuffer:buffer.native range:NSMakeRange(buffer.offset + offset, range) value:byte];
+		endEncoder(blit, fence);
+		return;
+	}
+
+	id<MTLComputePipelineState> pipeline = fillBufferPipeline();
+	if (!pipeline)
+	{
+		return;
+	}
+
+	const u32 args[2] = {u32(range / 4), value};
+	id<MTLFence>                 fence   = nil;
+	id<MTLComputeCommandEncoder> encoder = createComputeEncoder(fence);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:buffer.native offset:buffer.offset + offset atIndex:0];
+	[encoder setBytes:args length:sizeof(args) atIndex:1];
+	[encoder dispatchThreadgroups:MTLSizeMake(divUp(args[0], 64u), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	g_device->suspendComputeMarkers(encoder);
+	endEncoder(encoder, fence);
+}
+
+void Gfx_CopyBuffer(GfxContext* ctx, GfxBufferArg src, u64 srcOffset, GfxBufferArg dst, u64 dstOffset, u64 size)
+{
+	beginTransfer(ctx);
+	const BufferMTL& srcBuffer = g_device->m_resources.buffers[src];
+	const BufferMTL& dstBuffer = g_device->m_resources.buffers[dst];
+	const u64        range     = bufferRange(srcBuffer, srcOffset, size, "Gfx_CopyBuffer");
+	if (range == 0 || bufferRange(dstBuffer, dstOffset, range, "Gfx_CopyBuffer") == 0)
+	{
+		return;
+	}
+
+	if (GfxBuffer(src) == GfxBuffer(dst) && srcOffset < dstOffset + range && dstOffset < srcOffset + range)
+	{
+		Log::error("Gfx_CopyBuffer: source and destination ranges overlap");
+		return;
+	}
+
+	id<MTLFence>              fence = nil;
+	id<MTLBlitCommandEncoder> blit  = createBlitEncoder(fence);
+	[blit copyFromBuffer:srcBuffer.native
+	        sourceOffset:srcBuffer.offset + srcOffset
+	            toBuffer:dstBuffer.native
+	   destinationOffset:dstBuffer.offset + dstOffset
+	                size:range];
+	endEncoder(blit, fence);
+}
+
+void Gfx_WriteBuffer(GfxContext* ctx, GfxBufferArg h, u64 offset, const void* data, u64 size)
+{
+	beginTransfer(ctx);
+	const BufferMTL& buffer = g_device->m_resources.buffers[h];
+	if (!!(buffer.desc.flags & GfxBufferFlags::Transient))
+	{
+		Log::error("Gfx_WriteBuffer: buffer '%s' is Transient", buffer.desc.debugName ? buffer.desc.debugName : "<unnamed>");
+		return;
+	}
+
+	if (size == 0 || bufferRange(buffer, offset, size, "Gfx_WriteBuffer") == 0)
+	{
+		return;
+	}
+
+	const GfxDevice::UploadAllocation upload = g_device->allocateUpload(size, 16);
+	std::memcpy(upload.data, data, size_t(size));
+
+	id<MTLFence>              fence = nil;
+	id<MTLBlitCommandEncoder> blit  = createBlitEncoder(fence);
+	[blit copyFromBuffer:upload.buffer
+	        sourceOffset:upload.offset
+	            toBuffer:buffer.native
+	   destinationOffset:buffer.offset + offset
+	                size:size];
+	endEncoder(blit, fence);
+}
+
+static MTLClearColor clearColor(GfxFormat format, const GfxClearValue& value)
+{
+	double channels[4];
+	for (u32 i = 0; i < 4; ++i)
+	{
+		switch (getGfxFormatType(format))
+		{
+		case GfxFormatType_Uint: channels[i] = double(value.color[i]); break;
+		case GfxFormatType_Sint: channels[i] = double(s32(value.color[i])); break;
+		default:
+		{
+			float channel;
+			std::memcpy(&channel, &value.color[i], sizeof(channel));
+			channels[i] = channel;
+			break;
+		}
+		}
+	}
+	return MTLClearColorMake(channels[0], channels[1], channels[2], channels[3]);
+}
+
+static void setClearTarget(MTLRenderPassAttachmentDescriptor* attachment, const TextureMTL& texture, u32 mip, u32 slice)
+{
+	attachment.texture     = texture.native;
+	attachment.level       = mip;
+	attachment.loadAction  = MTLLoadActionClear;
+	attachment.storeAction = MTLStoreActionStore;
+	if (texture.desc.type == TextureType::Tex3D)
+	{
+		attachment.depthPlane = slice;
+	}
+	else
+	{
+		attachment.slice = slice;
+	}
+}
+
+void Gfx_ClearTexture(GfxContext* ctx, GfxTextureArg h, const GfxClearValue& value)
+{
+	beginTransfer(ctx);
+	const TextureMTL& texture = g_device->m_resources.textures[h];
+	if (!hasTransferUsage(texture.desc, GfxUsageFlags::TransferDst, "Gfx_ClearTexture"))
+	{
+		return;
+	}
+
+	const GfxFormat format = texture.desc.format;
+	if (isGfxFormatBlockCompressed(format))
+	{
+		Log::error("Gfx_ClearTexture: compressed formats cannot be cleared");
+		return;
+	}
+
+	const bool depth   = isGfxFormatDepth(format);
+	const bool stencil = isGfxFormatStencil(format);
+	for (u32 mip = 0; mip < u32(texture.native.mipmapLevelCount); ++mip)
+	{
+		const u32 slices = texture.desc.type == TextureType::Tex3D ? mipExtent(texture.desc, mip).z : textureSlices(texture.desc);
+		for (u32 slice = 0; slice < slices; ++slice)
+		{
+			MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			if (depth)
+			{
+				setClearTarget(pass.depthAttachment, texture, mip, slice);
+				pass.depthAttachment.clearDepth = value.depth;
+			}
+
+			if (stencil)
+			{
+				setClearTarget(pass.stencilAttachment, texture, mip, slice);
+				pass.stencilAttachment.clearStencil = value.stencil;
+			}
+
+			if (!depth && !stencil)
+			{
+				setClearTarget(pass.colorAttachments[0], texture, mip, slice);
+				pass.colorAttachments[0].clearColor = clearColor(format, value);
+			}
+
+			id<MTLFence>                fence   = nil;
+			id<MTLRenderCommandEncoder> encoder = createRenderEncoder(pass, "Clear texture", fence);
+			if (fence)
+			{
+				[encoder updateFence:fence afterStages:MTLRenderStageFragment];
+			}
+			[encoder endEncoding];
+		}
+	}
+}
+
+void Gfx_CopyTexture(GfxContext* ctx, GfxTextureArg src, const GfxImageRegion& srcRegion, GfxTextureArg dst,
+    const GfxImageRegion& dstRegion)
+{
+	beginTransfer(ctx);
+	if (GfxTexture(src) == GfxTexture(dst))
+	{
+		Log::error("Gfx_CopyTexture: source and destination are the same texture");
+		return;
+	}
+
+	const TextureMTL& srcTexture = g_device->m_resources.textures[src];
+	const TextureMTL& dstTexture = g_device->m_resources.textures[dst];
+	if (!hasTransferUsage(srcTexture.desc, GfxUsageFlags::TransferSrc, "Gfx_CopyTexture")
+	    || !hasTransferUsage(dstTexture.desc, GfxUsageFlags::TransferDst, "Gfx_CopyTexture"))
+	{
+		return;
+	}
+
+	const Tuple3u size = regionExtent(srcTexture.desc, srcRegion);
+
+	id<MTLFence>              fence = nil;
+	id<MTLBlitCommandEncoder> blit  = createBlitEncoder(fence);
+	[blit copyFromTexture:srcTexture.native
+	          sourceSlice:srcRegion.arrayLayer
+	          sourceLevel:srcRegion.mipLevel
+	         sourceOrigin:MTLOriginMake(srcRegion.offset.x, srcRegion.offset.y, srcRegion.offset.z)
+	           sourceSize:MTLSizeMake(size.x, size.y, size.z)
+	            toTexture:dstTexture.native
+	     destinationSlice:dstRegion.arrayLayer
+	     destinationLevel:dstRegion.mipLevel
+	    destinationOrigin:MTLOriginMake(dstRegion.offset.x, dstRegion.offset.y, dstRegion.offset.z)];
+	endEncoder(blit, fence);
+}
+
+void Gfx_UpdateTexture(GfxContext* ctx, GfxTextureArg h, const GfxImageRegion& region, const void* texels, u32 bytesPerRow)
+{
+	beginTransfer(ctx);
+	const TextureMTL& texture = g_device->m_resources.textures[h];
+	if (!hasTransferUsage(texture.desc, GfxUsageFlags::TransferDst, "Gfx_UpdateTexture"))
+	{
+		return;
+	}
+
+	const GfxFormat format   = texture.desc.format;
+	const Tuple3u   size     = regionExtent(texture.desc, region);
+	const u32       rowSize  = rowBytes(format, size.x);
+	const u32       rowCount = divUp(size.y, blockSide(format));
+	const u32       srcPitch = bytesPerRow ? bytesPerRow : rowSize;
+
+	const GfxDevice::UploadAllocation upload = g_device->allocateUpload(u64(rowSize) * rowCount * size.z, 256);
+	for (u32 row = 0; row < rowCount * size.z; ++row)
+	{
+		std::memcpy(static_cast<u8*>(upload.data) + size_t(row) * rowSize,
+		    static_cast<const u8*>(texels) + size_t(row) * srcPitch, rowSize);
+	}
+
+	id<MTLFence>              fence = nil;
+	id<MTLBlitCommandEncoder> blit  = createBlitEncoder(fence);
+	[blit copyFromBuffer:upload.buffer
+	           sourceOffset:upload.offset
+	      sourceBytesPerRow:rowSize
+	    sourceBytesPerImage:texture.desc.type == TextureType::Tex3D ? u64(rowSize) * rowCount : 0
+	             sourceSize:MTLSizeMake(size.x, size.y, size.z)
+	              toTexture:texture.native
+	       destinationSlice:region.arrayLayer
+	       destinationLevel:region.mipLevel
+	      destinationOrigin:MTLOriginMake(region.offset.x, region.offset.y, region.offset.z)];
+	endEncoder(blit, fence);
+}
+
+static void poisonTexture(const TextureMTL& texture)
+{
+	const GfxTextureDesc& desc      = texture.desc;
+	const Tuple3u         size      = mipExtent(desc, 0);
+	const u64             sliceSize = u64(rowBytes(desc.format, size.x)) * divUp(size.y, blockSide(desc.format));
+
+	id<MTLCommandBuffer> commandBuffer = g_device->uploadCommandBuffer();
+	if (!g_device->m_poisonBuffer || [g_device->m_poisonBuffer length] < sliceSize)
+	{
+		if (g_device->m_poisonBuffer)
+		{
+			g_device->enqueueDestroy(g_device->m_poisonBuffer);
+		}
+		g_device->m_poisonBuffer = [g_metalDevice newBufferWithLength:sliceSize options:MTLResourceStorageModePrivate];
+		id<MTLBlitCommandEncoder> fill = [commandBuffer blitCommandEncoder];
+		[fill fillBuffer:g_device->m_poisonBuffer range:NSMakeRange(0, sliceSize) value:GfxPoisonByte];
+		[fill endEncoding];
+	}
+
+	id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+	for (u32 mip = 0; mip < u32(texture.native.mipmapLevelCount); ++mip)
+	{
+		const Tuple3u extent   = mipExtent(desc, mip);
+		const u32     rowSize  = rowBytes(desc.format, extent.x);
+		const u64     slabSize = u64(rowSize) * divUp(extent.y, blockSide(desc.format));
+		for (u32 slice = 0; slice < textureSlices(desc); ++slice)
+		{
+			for (u32 z = 0; z < extent.z; ++z)
+			{
+				[blit copyFromBuffer:g_device->m_poisonBuffer
+				           sourceOffset:0
+				      sourceBytesPerRow:rowSize
+				    sourceBytesPerImage:desc.type == TextureType::Tex3D ? slabSize : 0
+				             sourceSize:MTLSizeMake(extent.x, extent.y, 1)
+				              toTexture:texture.native
+				       destinationSlice:slice
+				       destinationLevel:mip
+				      destinationOrigin:MTLOriginMake(0, 0, z)];
+			}
+		}
+	}
+	[blit endEncoding];
 }
 
 void Gfx_SetViewport(GfxContext* rc, const GfxViewport& viewport)
