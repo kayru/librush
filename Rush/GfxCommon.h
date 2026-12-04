@@ -4,6 +4,7 @@
 #include "RushC.h"
 
 #include "MathTypes.h"
+#include "UtilArray.h"
 #include "UtilResourcePool.h"
 #include "UtilTuple.h"
 
@@ -117,20 +118,27 @@ RUSH_GFX_RESOURCE_LIST(RUSH_GFX_RESOURCE_DECL)
 RUSH_GFX_RESOURCE_LIST(RUSH_GFX_RESOURCE_HANDLE)
 #undef RUSH_GFX_RESOURCE_HANDLE
 
-u32 Gfx_GenerateUniqueId();
+u64 Gfx_GenerateUniqueId();
 
 struct GfxRefCount
 {
 	GfxRefCount() = default;
 	explicit GfxRefCount(u32 refs) : m_refs(refs) {}
+	GfxRefCount(const GfxRefCount& other) : m_refs(other.m_refs.load(std::memory_order_relaxed)) {}
+	GfxRefCount& operator=(const GfxRefCount& other)
+	{
+		m_refs.store(other.m_refs.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		return *this;
+	}
 
-	void addReference() { m_refs++; }
+	void addReference() { m_refs.fetch_add(1, std::memory_order_relaxed); }
 	u32  removeReference()
 	{
-		RUSH_ASSERT(m_refs != 0);
-		return m_refs--;
+		const u32 prev = m_refs.fetch_sub(1, std::memory_order_acq_rel);
+		RUSH_ASSERT(prev != 0);
+		return prev;
 	}
-	u32 m_refs = 0;
+	std::atomic<u32> m_refs = 0;
 };
 
 struct GfxResourceBase : GfxRefCount
@@ -141,10 +149,10 @@ struct GfxResourceBase : GfxRefCount
 	GfxResourceBase(const GfxResourceBase&) = delete;
 	~GfxResourceBase() = default;
 
-	u32 getId() const { return m_id; }
+	u64 getId() const { return m_id; }
 
 private:
-	u32 m_id = Gfx_GenerateUniqueId();
+	u64 m_id = Gfx_GenerateUniqueId();
 };
 
 template <typename T> class GfxOwn

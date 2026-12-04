@@ -1,6 +1,7 @@
 #include "GfxCommon.h"
 #include "GfxDevice.h"
 #include "UtilLog.h"
+#include <atomic>
 #include <string.h>
 
 namespace Rush
@@ -490,10 +491,10 @@ GfxTextureDesc GfxTextureDesc::makeCube(u32 _size, GfxFormat _format, GfxUsageFl
 	return res;
 }
 
-static u32 g_uniqueIdCounter = 1;
-u32 Gfx_GenerateUniqueId()
+static std::atomic<u64> g_uniqueIdCounter = 1;
+u64 Gfx_GenerateUniqueId()
 {
-	return g_uniqueIdCounter++;
+	return g_uniqueIdCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
 }

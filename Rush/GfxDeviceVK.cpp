@@ -64,7 +64,7 @@ static PFN_vkCreateMetalSurfaceEXT              vkCreateMetalSurfaceEXT         
 inline void* offsetPtr(void* p, size_t offset) { return static_cast<char*>(p) + offset; }
 
 static GfxContext* allocateContext(GfxContextType type, const char* name);
-static GfxContext* getUploadContext();
+static void flushDeviceWork(GfxContext* dependentContext);
 static u32         aspectFlagsFromFormat(GfxFormat format);
 
 template <typename HandleType, typename ObjectType, typename PoolHandleType, typename ObjectTypeDeduced>
@@ -93,7 +93,7 @@ void releaseResource(ResourcePool<ObjectType, PoolHandleType>& pool, HandleType 
 		return;
 
 	t.destroy();
-	++g_device->m_resourceGeneration;
+	g_device->m_resourceGeneration.fetch_add(1, std::memory_order_relaxed);
 
 	pool.remove(handle);
 }
@@ -544,6 +544,27 @@ struct DestructionQueueVK
 	}
 
 	void flush(GfxDevice* device);
+};
+
+struct CreationUploadVK
+{
+	VkBuffer           staging = VK_NULL_HANDLE;
+	DeviceAllocationVK stagingAllocation;
+
+	VkImage                         image       = VK_NULL_HANDLE;
+	VkImageSubresourceRange         imageRange  = {};
+	VkImageLayout                   finalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	DynamicArray<VkBufferImageCopy> imageCopies;
+
+	VkBuffer     buffer     = VK_NULL_HANDLE;
+	VkBufferCopy bufferCopy = {};
+	bool         fillBuffer = false;
+};
+
+struct DeviceWorkVK
+{
+	DynamicArray<CreationUploadVK>         uploads;
+	DynamicArray<DestructionQueueVK::Item> destroys;
 };
 
 GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
@@ -1072,11 +1093,12 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 		semaphoreInfo.pNext = &timelineInfo;
 
 		V(vkCreateSemaphore(m_vulkanDevice, &semaphoreInfo, g_allocationCallbacks, &m_progressSemaphore));
+		V(vkCreateSemaphore(m_vulkanDevice, &semaphoreInfo, g_allocationCallbacks, &m_uploadSemaphore));
 	}
 
 	m_pendingDestructionQueue = UniquePtr<DestructionQueueVK>(new DestructionQueueVK);
-
-	m_pendingDestructionQueue = UniquePtr<DestructionQueueVK>(new DestructionQueueVK);
+	m_queuedWork              = UniquePtr<DeviceWorkVK>(new DeviceWorkVK);
+	m_drainedWork             = UniquePtr<DeviceWorkVK>(new DeviceWorkVK);
 
 	// Pipeline cache
 
@@ -1307,7 +1329,61 @@ static void extendDescriptorPool(GfxDevice::FrameData* frameData)
 	frameData->currentDescriptorPool = frameData->descriptorPools.back().m_descriptorPool;
 }
 
-template <typename T> void enqueueDestroy(T x) { g_device->m_pendingDestructionQueue->push(x); }
+template <typename T> void enqueueDestroy(T x)
+{
+	const std::lock_guard<std::mutex> lock(g_device->m_deviceWorkMutex);
+	g_device->m_queuedWork->destroys.push_back(x);
+}
+
+static void enqueueUpload(CreationUploadVK&& upload)
+{
+	const std::lock_guard<std::mutex> lock(g_device->m_deviceWorkMutex);
+	if (upload.staging)
+	{
+		g_device->m_queuedWork->destroys.push_back(upload.staging);
+		g_device->m_queuedWork->destroys.push_back(upload.stagingAllocation);
+	}
+
+	g_device->m_queuedWork->uploads.push_back(std::move(upload));
+}
+
+template <typename ChooseType>
+static DeviceAllocationVK allocateAndBind(VkBuffer buffer, VkImage image, ChooseType&& chooseType);
+
+static u8* createStaging(CreationUploadVK& upload, u64 size)
+{
+	VkBufferCreateInfo createInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	createInfo.size               = size;
+	createInfo.usage              = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+	V(vkCreateBuffer(g_vulkanDevice, &createInfo, g_allocationCallbacks, &upload.staging));
+	upload.stagingAllocation = allocateAndBind(upload.staging, VK_NULL_HANDLE,
+	    [](u32 memoryTypeBits) { return g_device->uploadMemoryType(memoryTypeBits); });
+	RUSH_ASSERT(upload.stagingAllocation.mapped);
+	return upload.stagingAllocation.mapped;
+}
+
+static void recordCreationUpload(GfxContext* context, CreationUploadVK& upload)
+{
+	if (upload.image)
+	{
+		context->addImageBarrier(
+		    upload.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &upload.imageRange);
+		context->flushBarriers();
+		vkCmdCopyBufferToImage(context->m_commandBuffer, upload.staging, upload.image,
+		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(upload.imageCopies.size()), upload.imageCopies.data());
+		context->addImageBarrier(
+		    upload.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, upload.finalLayout, &upload.imageRange);
+	}
+	else if (upload.fillBuffer)
+	{
+		vkCmdFillBuffer(context->m_commandBuffer, upload.buffer, 0, VK_WHOLE_SIZE, GfxPoisonByte * 0x01010101u);
+	}
+	else
+	{
+		vkCmdCopyBuffer(context->m_commandBuffer, upload.staging, upload.buffer, 1, &upload.bufferCopy);
+	}
+}
 
 GfxDevice::~GfxDevice()
 {
@@ -1335,16 +1411,16 @@ GfxDevice::~GfxDevice()
 
 	// Release everything
 
-	m_resources.queryPools.reset();
-	m_resources.accelerationStructures.reset();
-	m_resources.rayTracingPipelines.reset();
-	m_resources.renderPipelines.reset();
-	m_resources.computePipelines.reset();
-	m_resources.shaders.reset();
-	m_resources.buffers.reset();
-	m_resources.textures.reset();
-	m_resources.samplers.reset();
-	m_resources.descriptorSets.reset();
+	m_resources.descriptorSets.clear();
+	m_resources.queryPools.clear();
+	m_resources.accelerationStructures.clear();
+	m_resources.rayTracingPipelines.clear();
+	m_resources.renderPipelines.clear();
+	m_resources.computePipelines.clear();
+	m_resources.shaders.clear();
+	m_resources.buffers.clear();
+	m_resources.textures.clear();
+	m_resources.samplers.clear();
 
 	for (auto& it : m_defaultSetTemplates)
 	{
@@ -1361,6 +1437,8 @@ GfxDevice::~GfxDevice()
 		epoch.queue->flush(this);
 	}
 	m_destructionEpochs.clear();
+
+	m_pendingDestructionQueue->items.append(m_queuedWork->destroys.begin(), m_queuedWork->destroys.end());
 
 	m_pendingDestructionQueue->flush(this);
 
@@ -1407,6 +1485,7 @@ GfxDevice::~GfxDevice()
 	vkDestroyPipelineCache(m_vulkanDevice, m_pipelineCache, g_allocationCallbacks);
 
 	vkDestroySemaphore(m_vulkanDevice, m_progressSemaphore, g_allocationCallbacks);
+	vkDestroySemaphore(m_vulkanDevice, m_uploadSemaphore, g_allocationCallbacks);
 
 	for (VkSemaphore semaphore : m_renderCompleteSemaphores)
 	{
@@ -1464,7 +1543,8 @@ static VkRenderPass createRenderPassFromConfig(const GfxRenderTargetDesc& rtConf
 		key.colorFormats[i] = rtConfig.colorFormats[i];
 	}
 
-	auto existingPass = g_device->m_renderPasses.find(key);
+	const std::lock_guard<std::mutex> lock(g_device->m_cacheMutex);
+	const auto existingPass = g_device->m_renderPasses.find(key);
 	if (existingPass != g_device->m_renderPasses.end())
 	{
 		return existingPass->second;
@@ -1530,8 +1610,7 @@ static VkRenderPass createRenderPassFromConfig(const GfxRenderTargetDesc& rtConf
 	VkRenderPass renderPass = VK_NULL_HANDLE;
 	V(vkCreateRenderPass(g_vulkanDevice, &renderPassCreateInfo, g_allocationCallbacks, &renderPass));
 
-	g_device->m_renderPasses.insert(std::make_pair(key, renderPass));
-
+	g_device->m_renderPasses.emplace(key, renderPass);
 	return renderPass;
 }
 
@@ -1569,7 +1648,8 @@ VkRenderPass GfxDevice::createRenderPass(const GfxPassDesc& desc)
 	if (key.depthSampleCount == 0)
 		key.depthSampleCount = 1;
 
-	auto existingPass = m_renderPasses.find(key);
+	const std::lock_guard<std::mutex> lock(g_device->m_cacheMutex);
+	const auto existingPass = m_renderPasses.find(key);
 	if (existingPass != m_renderPasses.end())
 	{
 		return existingPass->second;
@@ -1655,8 +1735,7 @@ VkRenderPass GfxDevice::createRenderPass(const GfxPassDesc& desc)
 
 	V(vkCreateRenderPass(m_vulkanDevice, &renderPassCreateInfo, g_allocationCallbacks, &renderPass));
 
-	m_renderPasses.insert(std::make_pair(key, renderPass));
-
+	m_renderPasses.emplace(key, renderPass);
 	return renderPass;
 }
 
@@ -2214,7 +2293,7 @@ inline void recycleContext(GfxContext* context)
 	std::swap(context->m_commandBuffer, temp->m_commandBuffer);
 	std::swap(context->m_fence, temp->m_fence);
 
-	enqueueDestroy(temp);
+	g_device->m_pendingDestructionQueue->push(temp);
 }
 
 void GfxDevice::beginFrame()
@@ -2510,28 +2589,52 @@ DeviceAllocationVK DeviceMemoryVK::allocate(const Request& request)
 	std::vector<Block>& pool      = m_pools[poolIndex];
 	const u64           alignment = max<u64>(request.requirements.alignment, atom);
 	result.pool                   = poolIndex;
-	for (Block& block : pool)
+
+	size_t blockCount  = 0;
+	auto   suballocate = [&]
 	{
-		result.range = block.ranges.allocate(result.size, alignment);
-		if (result.range.valid())
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		for (Block& block : pool)
 		{
-			result.memory = block.memory;
-			result.offset = result.range.offset;
-			result.mapped = block.mapped ? block.mapped + result.offset : nullptr;
-			return result;
+			result.range = block.ranges.allocate(result.size, alignment);
+			if (result.range.valid())
+			{
+				result.memory = block.memory;
+				result.offset = result.range.offset;
+				result.mapped = block.mapped ? block.mapped + result.offset : nullptr;
+				return true;
+			}
 		}
+		blockCount = pool.size();
+		return false;
+	};
+
+	if (suballocate())
+	{
+		return result;
+	}
+
+	const std::lock_guard<std::mutex> growthLock(m_growthMutex);
+	if (suballocate())
+	{
+		return result;
 	}
 
 	// Blocks grow from 1/8 of the maximum, so small apps reserve little
 	const u64 heapSize     = g_device->m_deviceMemoryProps.memoryHeaps[type.heapIndex].size;
 	const u64 maxBlockSize = min(MaxBlockSize, heapSize / 8);
-	const u64 growthSize   = maxBlockSize >> (3 - min<size_t>(pool.size(), 3));
+	const u64 growthSize   = maxBlockSize >> (3 - min<size_t>(blockCount, 3));
 	const u64 blockSize    = alignUp(max(min(maxBlockSize, max(growthSize, std::bit_ceil(result.size))), result.size), atom);
 
 	Request blockRequest   = request;
 	blockRequest.dedicated = false;
-	Block& block           = pool.emplace_back();
-	block.memory           = allocateMemory(blockRequest, blockSize, &block.mapped);
+	u8*                  mapped = nullptr;
+	const VkDeviceMemory memory = allocateMemory(blockRequest, blockSize, &mapped);
+
+	const std::lock_guard<std::mutex> lock(m_mutex);
+	Block& block = pool.emplace_back();
+	block.memory = memory;
+	block.mapped = mapped;
 	block.ranges.reset(blockSize);
 
 	result.range  = block.ranges.allocate(result.size, alignment);
@@ -2550,24 +2653,35 @@ void DeviceMemoryVK::free(const DeviceAllocationVK& allocation)
 		return;
 	}
 
-	std::vector<Block>& pool = m_pools[allocation.pool];
-	const auto it = std::find_if(pool.begin(), pool.end(), [&](const Block& b) { return b.memory == allocation.memory; });
-	RUSH_ASSERT(it != pool.end());
-	it->ranges.free(allocation.range);
-	if (it->ranges.freeSize() != it->ranges.size())
+	VkDeviceMemory emptyMemory = VK_NULL_HANDLE;
+	u8*            emptyMapped = nullptr;
 	{
-		return;
-	}
-
-	// Keep one empty block per pool, so resources created every frame do not reallocate blocks
-	for (const Block& other : pool)
-	{
-		if (&other != &*it && other.ranges.freeSize() == other.ranges.size())
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		std::vector<Block>& pool = m_pools[allocation.pool];
+		const auto it = std::find_if(pool.begin(), pool.end(), [&](const Block& b) { return b.memory == allocation.memory; });
+		RUSH_ASSERT(it != pool.end());
+		it->ranges.free(allocation.range);
+		if (it->ranges.freeSize() != it->ranges.size())
 		{
-			freeMemory(it->memory, it->mapped);
-			pool.erase(it);
 			return;
 		}
+
+		// Keep one empty block per pool, so resources created every frame do not reallocate blocks
+		for (const Block& other : pool)
+		{
+			if (&other != &*it && other.ranges.freeSize() == other.ranges.size())
+			{
+				emptyMemory = it->memory;
+				emptyMapped = it->mapped;
+				pool.erase(it);
+				break;
+			}
+		}
+	}
+
+	if (emptyMemory)
+	{
+		freeMemory(emptyMemory, emptyMapped);
 	}
 }
 
@@ -2871,15 +2985,16 @@ void GfxContext::submit(VkQueue queue, VkSemaphore timelineSemaphore, u64 timeli
 {
 	RUSH_ASSERT_MSG(m_openBufferUpdates.empty(), "Submitting with a Gfx_BeginUpdateBuffer not yet ended");
 
-	if (!m_pendingBufferUploads.empty())
+	flushDeviceWork(this);
+	submitCommands(queue, timelineSemaphore, timelineValue, binarySemaphore, m_device->m_uploadValue);
+}
+
+void GfxContext::submitCommands(
+    VkQueue queue, VkSemaphore timelineSemaphore, u64 timelineValue, VkSemaphore binarySemaphore, u64 uploadWaitValue)
+{
+	if (uploadWaitValue)
 	{
-		GfxContext* uploadContext = getUploadContext();
-		for (const BufferCopyCommand& cmd : m_pendingBufferUploads)
-		{
-			vkCmdCopyBuffer(uploadContext->m_commandBuffer, cmd.srcBuffer, cmd.dstBuffer, 1, &cmd.region);
-		}
-		m_device->flushUploadContext(this);
-		m_pendingBufferUploads.clear();
+		addDependency(m_device->m_uploadSemaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	}
 
 	DynamicArray<VkSemaphore> signalSemaphores;
@@ -2899,6 +3014,11 @@ void GfxContext::submit(VkQueue queue, VkSemaphore timelineSemaphore, u64 timeli
 	VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
 
 	DynamicArray<u64> waitValues(m_waitSemaphores.size(), 0);
+	if (uploadWaitValue)
+	{
+		waitValues.back() = uploadWaitValue;
+	}
+
 	DynamicArray<u64> signalValues;
 	if (m_useCompletionSemaphore)
 	{
@@ -3568,7 +3688,8 @@ VkDescriptorUpdateTemplate GfxDevice::getDefaultSetTemplate(VkDescriptorSetLayou
 		return VK_NULL_HANDLE;
 	}
 
-	auto existing = m_defaultSetTemplates.find(layout);
+	const std::lock_guard<std::mutex> lock(g_device->m_cacheMutex);
+	const auto existing = m_defaultSetTemplates.find(layout);
 	if (existing != m_defaultSetTemplates.end())
 	{
 		return existing->second;
@@ -3606,8 +3727,8 @@ VkDescriptorUpdateTemplate GfxDevice::getDefaultSetTemplate(VkDescriptorSetLayou
 
 	VkDescriptorUpdateTemplate result = VK_NULL_HANDLE;
 	V(vkCreateDescriptorUpdateTemplate(m_vulkanDevice, &createInfo, g_allocationCallbacks, &result));
-	m_defaultSetTemplates.insert(std::make_pair(layout, result));
 
+	m_defaultSetTemplates.emplace(layout, result);
 	return result;
 }
 
@@ -4036,43 +4157,43 @@ void Gfx_Release(GfxDevice* dev)
 	g_device = nullptr;
 }
 
-static GfxContext* getUploadContext()
+static void flushDeviceWork(GfxContext* dependentContext)
 {
-	if (g_device->m_currentUploadContext == nullptr)
+	GfxDevice* device = dependentContext->m_device;
 	{
-		GfxContextType contextType = g_device->m_transferQueue ? GfxContextType::Transfer : GfxContextType::Graphics;
-
-		g_device->m_currentUploadContext = allocateContext(contextType, "Upload");
-		g_device->m_currentUploadContext->beginBuild();
+		const std::lock_guard<std::mutex> lock(device->m_deviceWorkMutex);
+		std::swap(device->m_queuedWork, device->m_drainedWork);
 	}
-	return g_device->m_currentUploadContext;
-}
 
-void GfxDevice::flushUploadContext(GfxContext* dependentContext, bool waitForCompletion)
-{
-	if (!m_currentUploadContext)
+	DeviceWorkVK& work = *device->m_drainedWork.get();
+	device->m_pendingDestructionQueue->items.append(work.destroys.begin(), work.destroys.end());
+	work.destroys.clear();
+
+	if (work.uploads.empty() && dependentContext->m_pendingBufferUploads.empty())
+	{
 		return;
-
-	m_currentUploadContext->endBuild();
-
-	if (dependentContext)
-	{
-		m_currentUploadContext->m_useCompletionSemaphore = true;
-		dependentContext->addDependency(
-		    m_currentUploadContext->m_completionSemaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	}
 
-	VkQueue queue = g_device->m_transferQueue ? g_device->m_transferQueue : g_device->m_graphicsQueue;
+	GfxContext* context =
+	    allocateContext(device->m_transferQueue ? GfxContextType::Transfer : GfxContextType::Graphics, "Upload");
+	context->beginBuild();
 
-	m_currentUploadContext->submit(queue);
-
-	enqueueDestroy(m_currentUploadContext);
-	m_currentUploadContext = nullptr;
-
-	if (waitForCompletion)
+	for (CreationUploadVK& upload : work.uploads)
 	{
-		V(vkQueueWaitIdle(queue));
+		recordCreationUpload(context, upload);
 	}
+	work.uploads.clear();
+
+	for (const auto& cmd : dependentContext->m_pendingBufferUploads)
+	{
+		vkCmdCopyBuffer(context->m_commandBuffer, cmd.srcBuffer, cmd.dstBuffer, 1, &cmd.region);
+	}
+	dependentContext->m_pendingBufferUploads.clear();
+
+	context->endBuild();
+	context->submitCommands(device->m_transferQueue ? device->m_transferQueue : device->m_graphicsQueue,
+	    device->m_uploadSemaphore, ++device->m_uploadValue, VK_NULL_HANDLE, 0);
+	device->m_pendingDestructionQueue->push(context);
 }
 
 void Gfx_BeginFrame()
@@ -4085,12 +4206,6 @@ void Gfx_BeginFrame()
 		// beginFrame recreates it
 		g_device->m_swapChainValid = false;
 		g_device->m_resizeEvents.clear();
-	}
-
-	if (g_device->m_frameCount == 0 && g_device->m_currentUploadContext)
-	{
-		// Upload initial data (before first frame)
-		g_device->flushUploadContext(nullptr, true);
 	}
 
 	g_device->beginFrame();
@@ -4195,8 +4310,6 @@ void Gfx_EndFrame()
 	}
 
 	g_context->endBuild();
-
-	g_device->flushUploadContext(g_context);
 
 	g_device->endFrame();
 }
@@ -4408,8 +4521,6 @@ GfxDisplayTiming Gfx_GetDisplayTiming() { return g_device->m_displayTiming; }
 
 GfxProgressId Gfx_Submit()
 {
-	g_device->flushUploadContext(g_context);
-
 	if (!g_context->m_isActive)
 	{
 		return Gfx_GetPendingProgressId();
@@ -5180,7 +5291,8 @@ VkDescriptorSetLayout GfxDevice::createDescriptorSetLayout(
 	key.resourceStageFlags       = resourceStageFlags;
 	key.useDynamicUniformBuffers = useDynamicUniformBuffers;
 
-	auto existing = m_descriptorSetLayouts.find(key);
+	const std::lock_guard<std::mutex> lock(g_device->m_cacheMutex);
+	const auto existing = m_descriptorSetLayouts.find(key);
 	if (existing != m_descriptorSetLayouts.end())
 	{
 		return existing->second;
@@ -5298,8 +5410,7 @@ VkDescriptorSetLayout GfxDevice::createDescriptorSetLayout(
 	VkDescriptorSetLayout res = VK_NULL_HANDLE;
 	V(vkCreateDescriptorSetLayout(g_vulkanDevice, &descriptorSetLayoutCreateInfo, g_allocationCallbacks, &res));
 
-	m_descriptorSetLayouts.insert(std::make_pair(key, res));
-
+	m_descriptorSetLayouts.emplace(key, res);
 	return res;
 }
 
@@ -6011,11 +6122,14 @@ static void poisonTexture(TextureVK& texture)
 	const u32             layers = getTextureArrayLayerCount(desc);
 	const Tuple3u         size   = mipExtent(desc, 0);
 
-	const MemoryBlockVK staging =
-	    allocTransferStaging(regionBytes(desc.format, {size.x, size.y, 1}), texelBlock(desc.format).bytes);
-	memset(staging.mappedBuffer, GfxPoisonByte, size_t(staging.size));
+	const u64 stagingSize = regionBytes(desc.format, {size.x, size.y, 1});
 
-	DynamicArray<VkBufferImageCopy> copies;
+	CreationUploadVK upload;
+	memset(createStaging(upload, stagingSize), GfxPoisonByte, size_t(stagingSize));
+	upload.image             = texture.image;
+	upload.imageRange        = fullSubresourceRange(texture);
+	upload.finalLayout       = !!(desc.usage & GfxUsageFlags::ShaderResource) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	                                                                         : VK_IMAGE_LAYOUT_GENERAL;
 	for (u32 mip = 0; mip < desc.mips; ++mip)
 	{
 		const Tuple3u extent = mipExtent(desc, mip);
@@ -6024,26 +6138,16 @@ static void poisonTexture(TextureVK& texture)
 			for (u32 z = 0; z < extent.z; ++z)
 			{
 				VkBufferImageCopy copy = {};
-				copy.bufferOffset      = staging.offset;
 				copy.imageSubresource  = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
 				copy.imageOffset       = {0, 0, s32(z)};
 				copy.imageExtent       = {extent.x, extent.y, 1};
-				copies.emplace(copy);
+				upload.imageCopies.emplace(copy);
 			}
 		}
 	}
 
-	GfxContext*             uploadContext = getUploadContext();
-	VkImageSubresourceRange range         = fullSubresourceRange(texture);
-	uploadContext->addImageBarrier(texture.image, texture.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &range);
-	uploadContext->flushBarriers();
-	vkCmdCopyBufferToImage(uploadContext->m_commandBuffer, staging.buffer, texture.image,
-	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(copies.size()), copies.data());
-
-	const VkImageLayout layout = !!(desc.usage & GfxUsageFlags::ShaderResource) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-	                                                                           : VK_IMAGE_LAYOUT_GENERAL;
-	texture.currentLayout =
-	    uploadContext->addImageBarrier(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layout, &range);
+	texture.currentLayout = upload.finalLayout;
+	enqueueUpload(std::move(upload));
 }
 
 TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* data, u32 count, const void* pixels)
@@ -6186,14 +6290,6 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 
 	if (data)
 	{
-		GfxContext* uploadContext = getUploadContext();
-
-		VkImageSubresourceRange subresourceRange = {
-		    VK_IMAGE_ASPECT_COLOR_BIT, 0, desc.mips, 0, imageCreateInfo.arrayLayers};
-		uploadContext->addImageBarrier(
-		    res.image, res.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &subresourceRange);
-		uploadContext->flushBarriers();
-
 		const size_t bitsPerPixel   = getBitsPerPixel(desc.format);
 		const size_t bitsPerElement = (isGfxFormatBlockCompressed(desc.format) ? 16 * bitsPerPixel : bitsPerPixel);
 
@@ -6213,10 +6309,13 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			stagingBufferSize += alignedLevelSize;
 		}
 
-		MemoryBlockVK stagingBlock = g_device->m_transientHostAllocator.alloc(stagingBufferSize, 16);
+		CreationUploadVK upload;
+		u8* stagingImagePixels   = createStaging(upload, stagingBufferSize);
+		upload.image             = res.image;
+		upload.imageRange        = {VK_IMAGE_ASPECT_COLOR_BIT, 0, desc.mips, 0, imageCreateInfo.arrayLayers};
+		upload.finalLayout       = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-		size_t stagingImageOffset = stagingBlock.offset;
-		u8*    stagingImagePixels = (u8*)stagingBlock.mappedBuffer;
+		size_t stagingImageOffset = 0;
 
 		for (u32 i = 0; i < count; ++i)
 		{
@@ -6244,17 +6343,14 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			bufferImageCopy.imageOffset = VkOffset3D{0, 0, 0};
 			bufferImageCopy.imageExtent = VkExtent3D{mipWidth, mipHeight, mipDepth};
 
-			vkCmdCopyBufferToImage(uploadContext->m_commandBuffer, stagingBlock.buffer, res.image,
-			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bufferImageCopy);
+			upload.imageCopies.emplace(bufferImageCopy);
 
 			stagingImagePixels += alignedLevelSize;
 			stagingImageOffset += alignedLevelSize;
 		}
 
-		res.currentLayout = uploadContext->addImageBarrier(res.image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			&subresourceRange);
+		res.currentLayout = upload.finalLayout;
+		enqueueUpload(std::move(upload));
 	}
 	else if (poison)
 	{
@@ -6494,20 +6590,20 @@ static BufferVK createBuffer(const GfxBufferDesc& desc, const void* data)
 		RUSH_ASSERT(!desc.hostVisible || res.allocation.mapped);
 	}
 
-	if (data)
+	if (data && res.allocation.mapped && !res.mappedNonCoherent)
 	{
-		MemoryBlockVK stagingBlock = g_device->m_transientHostAllocator.alloc(bufferCreateInfo.size, 16);
+		memcpy(res.allocation.mapped, data, bufferCreateInfo.size);
+		res.lastUpdateFrame = g_device->m_frameCount.load(std::memory_order_relaxed);
+	}
+	else if (data)
+	{
+		CreationUploadVK upload;
+		memcpy(createStaging(upload, bufferCreateInfo.size), data, bufferCreateInfo.size);
+		upload.buffer            = res.info.buffer;
+		upload.bufferCopy.size   = bufferCreateInfo.size;
+		enqueueUpload(std::move(upload));
 
-		memcpy(stagingBlock.mappedBuffer, data, bufferCreateInfo.size);
-
-		GfxContext*  uploadContext = getUploadContext();
-		VkBufferCopy region        = {};
-		region.srcOffset           = stagingBlock.offset;
-		region.dstOffset           = 0;
-		region.size                = bufferCreateInfo.size;
-		vkCmdCopyBuffer(uploadContext->m_commandBuffer, stagingBlock.buffer, res.info.buffer, 1, &region);
-
-		res.lastUpdateFrame = g_device->m_frameCount;
+		res.lastUpdateFrame = g_device->m_frameCount.load(std::memory_order_relaxed);
 	}
 	else if (isStatic && g_device->m_cfg.poisonResources && res.info.range != 0)
 	{
@@ -6517,8 +6613,10 @@ static BufferVK createBuffer(const GfxBufferDesc& desc, const void* data)
 		}
 		else
 		{
-			const u32 bits = GfxPoisonByte * 0x01010101u;
-			vkCmdFillBuffer(getUploadContext()->m_commandBuffer, res.info.buffer, 0, VK_WHOLE_SIZE, bits);
+			CreationUploadVK upload;
+			upload.buffer     = res.info.buffer;
+			upload.fillBuffer = true;
+			enqueueUpload(std::move(upload));
 		}
 	}
 
@@ -6869,8 +6967,6 @@ GfxContext* Gfx_BeginAsyncCompute(GfxContext* parentContext)
 {
 	RUSH_ASSERT_MSG(parentContext->m_type == GfxContextType::Graphics,
 	    "Kicking async compute is only implemented on graphics contexts.");
-
-	g_device->flushUploadContext(parentContext);
 
 	GfxContext* asyncContext = allocateContext(GfxContextType::Compute, "Compute");
 
@@ -8253,8 +8349,7 @@ void RayTracingPipelineVK::destroy()
 	}
 
 	enqueueDestroy(pipeline);
-
-	vkDestroyPipelineLayout(g_vulkanDevice, pipelineLayout, g_allocationCallbacks);
+	enqueueDestroy(pipelineLayout);
 }
 
 void Gfx_SetAccelerationStructure(GfxContext* ctx, u32 idx, GfxAccelerationStructureArg h)

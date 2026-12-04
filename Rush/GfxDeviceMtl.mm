@@ -418,6 +418,12 @@ GfxDevice::~GfxDevice()
 {
 	g_metalDevice = nil;
 
+	for (DestructionEpoch& epoch : m_destructionEpochs)
+	{
+		epoch.queue.flush();
+	}
+	m_pendingDestruction.flush();
+
 	[m_uploadChunk.buffer release];
 	for (const UploadChunk& chunk : m_usedUploadChunks)
 	{
@@ -467,9 +473,9 @@ GfxDevice::~GfxDevice()
 	m_window = nullptr;
 }
 
-u32 GfxDevice::generateId()
+u64 GfxDevice::generateId()
 {
-	return m_uniqueResourceCounter++;
+	return m_uniqueResourceCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
 // device
@@ -627,7 +633,7 @@ void Gfx_EndFrame()
 		TextureMTL tempTex;
 		tempTex.native = g_device->m_backBufferTexture;
 		tempTex.desc = GfxTextureDesc::make2D(width, height, backBufferFormat);
-		const GfxTexture srcHandle = g_device->m_resources.textures.push(tempTex);
+		const GfxTexture srcHandle = g_device->m_resources.textures.push(std::move(tempTex));
 
 		const GfxImageCopyInfo preInfo = Gfx_GetImageCopyInfo(backBufferFormat, {width, height, 1});
 		const u32 bufferSize = preInfo.bytesPerRow * preInfo.rowCount;
@@ -639,7 +645,7 @@ void Gfx_EndFrame()
 
 		BufferMTL tempBuf;
 		tempBuf.native = g_device->m_pendingScreenshot.buffer;
-		const GfxBuffer dstHandle = g_device->m_resources.buffers.push(tempBuf);
+		const GfxBuffer dstHandle = g_device->m_resources.buffers.push(std::move(tempBuf));
 
 		GfxImageRegion region;
 		const GfxImageCopyInfo info = Gfx_CopyTextureToBuffer(g_context, srcHandle, region, dstHandle);
@@ -1022,32 +1028,25 @@ static void recordInterval(GfxDevice::TimingGpuState& state, id<MTLCommandBuffer
 	}
 }
 
-id<MTLCommandBuffer> GfxDevice::uploadCommandBuffer()
+static void logCommandBufferErrors(id<MTLCommandBuffer> buffer, const char* what)
 {
-	if (!m_uploadCommandBuffer)
-	{
-		m_uploadCommandBuffer = [[m_commandQueue commandBuffer] retain];
-	}
-	return m_uploadCommandBuffer;
-}
-
-void GfxDevice::flushUploadCommandBuffer()
-{
-	if (!m_uploadCommandBuffer)
+	if (buffer.status != MTLCommandBufferStatusError)
 	{
 		return;
 	}
 
-	id<MTLCommandBuffer> commandBuffer = m_uploadCommandBuffer;
-	m_uploadCommandBuffer = nil;
-	commitCommandBuffer(commandBuffer, "upload");
-	[commandBuffer release];
+	Log::warning("GPU error (%s): %s", what, [[buffer.error localizedDescription] UTF8String]);
+	if (@available(macOS 14.0, iOS 17.0, *))
+	{
+		for (id<MTLFunctionLog> log in buffer.logs)
+		{
+			Log::warning("  GPU log: %s", [[log description] UTF8String]);
+		}
+	}
 }
 
 void GfxDevice::commitCommandBuffer(id<MTLCommandBuffer> commandBuffer, const char* what)
 {
-	flushUploadCommandBuffer();
-
 	std::shared_ptr<TimingGpuState> state;
 	if (TimingFrame* frame = timingFrame())
 	{
@@ -1062,18 +1061,14 @@ void GfxDevice::commitCommandBuffer(id<MTLCommandBuffer> commandBuffer, const ch
 			recordInterval(*state, buffer);
 			++state->completed;
 		}
-		if (buffer.status == MTLCommandBufferStatusError)
-		{
-			Log::warning("GPU error (%s): %s", what, [[buffer.error localizedDescription] UTF8String]);
-			if (@available(macOS 14.0, iOS 17.0, *))
-			{
-				for (id<MTLFunctionLog> log in buffer.logs)
-				{
-					Log::warning("  GPU log: %s", [[log description] UTF8String]);
-				}
-			}
-		}
+		logCommandBufferErrors(buffer, what);
 	}];
+	[commandBuffer commit];
+}
+
+static void commitCreationCommandBuffer(id<MTLCommandBuffer> commandBuffer)
+{
+	[commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) { logCommandBufferErrors(buffer, "upload"); }];
 	[commandBuffer commit];
 }
 
@@ -1475,7 +1470,10 @@ static GfxOwn<T> createShaderResource(const GfxShaderSource& code)
 
 GfxOwn<GfxComputeShader> Gfx_CreateComputeShader(const GfxShaderSource& code)
 {
-	return createShaderResource<GfxComputeShader>(code);
+	@autoreleasepool
+	{
+		return createShaderResource<GfxComputeShader>(code);
+	}
 }
 
 
@@ -1483,14 +1481,20 @@ GfxOwn<GfxComputeShader> Gfx_CreateComputeShader(const GfxShaderSource& code)
 
 GfxOwn<GfxVertexShader> Gfx_CreateVertexShader(const GfxShaderSource& code)
 {
-	return createShaderResource<GfxVertexShader>(code);
+	@autoreleasepool
+	{
+		return createShaderResource<GfxVertexShader>(code);
+	}
 }
 
 
 // pixel shader
 GfxOwn<GfxPixelShader> Gfx_CreatePixelShader(const GfxShaderSource& code)
 {
-	return createShaderResource<GfxPixelShader>(code);
+	@autoreleasepool
+	{
+		return createShaderResource<GfxPixelShader>(code);
+	}
 }
 
 
@@ -1569,221 +1573,230 @@ static void initBindingOffsets(const GfxShaderBindingDesc& bindings, u32& consta
 
 GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc)
 {
-	RUSH_ASSERT(desc.vs.valid() || desc.ms.valid());
-
-	RenderPipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.desc = desc;
-
-	result.vs.retain(desc.vs);
-	result.ps.retain(desc.ps);
-
-	initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
-		result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
-		result.descriptorSetCount, result.defaultDescriptorSet);
-
-	// Build MTLRenderPipelineDescriptor
-	MTLRenderPipelineDescriptor* pipelineDescriptor = [MTLRenderPipelineDescriptor new];
-
-	MTLVertexDescriptor* vertexDescriptor = createMTLVertexDescriptor(desc.vertexFormat);
-	if (vertexDescriptor)
+	@autoreleasepool
 	{
-		pipelineDescriptor.vertexDescriptor = vertexDescriptor;
-		[vertexDescriptor release];
-	}
+		RUSH_ASSERT(desc.vs.valid() || desc.ms.valid());
 
-	if (desc.vs.valid())
-	{
-		const auto& vertexShader = g_device->m_resources.shaders[desc.vs];
-		pipelineDescriptor.vertexFunction = vertexShader.function;
-	}
+		RenderPipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.desc = desc;
 
-	if (desc.ps.valid())
-	{
-		const auto& pixelShader = g_device->m_resources.shaders[desc.ps];
-		pipelineDescriptor.fragmentFunction = pixelShader.function;
-	}
+		result.vs.retain(desc.vs);
+		result.ps.retain(desc.ps);
 
-	pipelineDescriptor.inputPrimitiveTopology = convertPrimitiveTopology(desc.primitive);
+		initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
+			result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
+			result.descriptorSetCount, result.defaultDescriptorSet);
 
-	if (desc.renderTarget.depthFormat != GfxFormat_Unknown)
-	{
-		pipelineDescriptor.depthAttachmentPixelFormat = convertPixelFormat(desc.renderTarget.depthFormat);
-	}
-	else
-	{
-		pipelineDescriptor.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
-	}
+		// Build MTLRenderPipelineDescriptor
+		MTLRenderPipelineDescriptor* pipelineDescriptor = [MTLRenderPipelineDescriptor new];
 
-	const u32 rasterSamples = desc.renderTarget.sampleCount > 0 ? desc.renderTarget.sampleCount : 1;
-#if defined(RUSH_PLATFORM_IOS) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000)
-	pipelineDescriptor.rasterSampleCount = rasterSamples;
-#else
-	pipelineDescriptor.sampleCount = rasterSamples;
-#endif
-
-	const u32 colorTargetCount = desc.renderTarget.getColorTargetCount();
-	for (u32 i = 0; i < colorTargetCount; ++i)
-	{
-		const auto& blendState = desc.blend[i];
-		pipelineDescriptor.colorAttachments[i].pixelFormat = convertPixelFormat(desc.renderTarget.colorFormats[i]);
-		pipelineDescriptor.colorAttachments[i].blendingEnabled = blendState.enable;
-		pipelineDescriptor.colorAttachments[i].rgbBlendOperation = convertBlendOp(blendState.op);
-		pipelineDescriptor.colorAttachments[i].sourceRGBBlendFactor = convertBlendParam(blendState.src);
-		pipelineDescriptor.colorAttachments[i].destinationRGBBlendFactor = convertBlendParam(blendState.dst);
-		if (blendState.alphaSeparate)
+		MTLVertexDescriptor* vertexDescriptor = createMTLVertexDescriptor(desc.vertexFormat);
+		if (vertexDescriptor)
 		{
-			pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.alphaOp);
-			pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.alphaSrc);
-			pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.alphaDst);
+			pipelineDescriptor.vertexDescriptor = vertexDescriptor;
+			[vertexDescriptor release];
+		}
+
+		if (desc.vs.valid())
+		{
+			const auto& vertexShader = g_device->m_resources.shaders[desc.vs];
+			pipelineDescriptor.vertexFunction = vertexShader.function;
+		}
+
+		if (desc.ps.valid())
+		{
+			const auto& pixelShader = g_device->m_resources.shaders[desc.ps];
+			pipelineDescriptor.fragmentFunction = pixelShader.function;
+		}
+
+		pipelineDescriptor.inputPrimitiveTopology = convertPrimitiveTopology(desc.primitive);
+
+		if (desc.renderTarget.depthFormat != GfxFormat_Unknown)
+		{
+			pipelineDescriptor.depthAttachmentPixelFormat = convertPixelFormat(desc.renderTarget.depthFormat);
 		}
 		else
 		{
-			pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.op);
-			pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.src);
-			pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.dst);
+			pipelineDescriptor.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
 		}
+
+		const u32 rasterSamples = desc.renderTarget.sampleCount > 0 ? desc.renderTarget.sampleCount : 1;
+	#if defined(RUSH_PLATFORM_IOS) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000)
+		pipelineDescriptor.rasterSampleCount = rasterSamples;
+	#else
+		pipelineDescriptor.sampleCount = rasterSamples;
+	#endif
+
+		const u32 colorTargetCount = desc.renderTarget.getColorTargetCount();
+		for (u32 i = 0; i < colorTargetCount; ++i)
+		{
+			const auto& blendState = desc.blend[i];
+			pipelineDescriptor.colorAttachments[i].pixelFormat = convertPixelFormat(desc.renderTarget.colorFormats[i]);
+			pipelineDescriptor.colorAttachments[i].blendingEnabled = blendState.enable;
+			pipelineDescriptor.colorAttachments[i].rgbBlendOperation = convertBlendOp(blendState.op);
+			pipelineDescriptor.colorAttachments[i].sourceRGBBlendFactor = convertBlendParam(blendState.src);
+			pipelineDescriptor.colorAttachments[i].destinationRGBBlendFactor = convertBlendParam(blendState.dst);
+			if (blendState.alphaSeparate)
+			{
+				pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.alphaOp);
+				pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.alphaSrc);
+				pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.alphaDst);
+			}
+			else
+			{
+				pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.op);
+				pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.src);
+				pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.dst);
+			}
+		}
+
+		NSError* error = nullptr;
+		result.renderPipeline = [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
+		[pipelineDescriptor release];
+		if (!result.renderPipeline)
+		{
+			Log::error("Failed to create render pipeline state: %s",
+				error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
+			return {};
+		}
+
+		// Create depth-stencil state
+		MTLDepthStencilDescriptor* dsDescriptor = [MTLDepthStencilDescriptor new];
+		dsDescriptor.depthCompareFunction = desc.depthStencil.enable ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
+		dsDescriptor.depthWriteEnabled = desc.depthStencil.enable ? desc.depthStencil.writeEnable : false;
+		result.depthStencilState = [g_metalDevice newDepthStencilStateWithDescriptor:dsDescriptor];
+		[dsDescriptor release];
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.renderPipelines, result));
 	}
-
-	NSError* error = nullptr;
-	result.renderPipeline = [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
-	[pipelineDescriptor release];
-	if (!result.renderPipeline)
-	{
-		Log::error("Failed to create render pipeline state: %s",
-			error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
-		return {};
-	}
-
-	// Create depth-stencil state
-	MTLDepthStencilDescriptor* dsDescriptor = [MTLDepthStencilDescriptor new];
-	dsDescriptor.depthCompareFunction = desc.depthStencil.enable ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
-	dsDescriptor.depthWriteEnabled = desc.depthStencil.enable ? desc.depthStencil.writeEnable : false;
-	result.depthStencilState = [g_metalDevice newDepthStencilStateWithDescriptor:dsDescriptor];
-	[dsDescriptor release];
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.renderPipelines, result));
 }
 
 GfxOwn<GfxComputePipeline> Gfx_CreateComputePipeline(const GfxComputePipelineDesc& desc)
 {
-	RUSH_ASSERT(desc.cs.valid());
-
-	ComputePipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.desc = desc;
-
-	id<MTLFunction> computeShader = g_device->m_resources.shaders[desc.cs].function;
-	NSError* error = nullptr;
-	result.computePipeline = [g_metalDevice newComputePipelineStateWithFunction:computeShader error:&error];
-	if (!result.computePipeline)
+	@autoreleasepool
 	{
-		Log::error("Failed to create compute pipeline state: %s",
-			error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
-		return {};
+		RUSH_ASSERT(desc.cs.valid());
+
+		ComputePipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.desc = desc;
+
+		id<MTLFunction> computeShader = g_device->m_resources.shaders[desc.cs].function;
+		NSError* error = nullptr;
+		result.computePipeline = [g_metalDevice newComputePipelineStateWithFunction:computeShader error:&error];
+		if (!result.computePipeline)
+		{
+			Log::error("Failed to create compute pipeline state: %s",
+				error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
+			return {};
+		}
+
+		result.workGroupSize = desc.workGroupSize;
+
+		initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
+			result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
+			result.descriptorSetCount, result.defaultDescriptorSet);
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.computePipelines, result));
 	}
-
-	result.workGroupSize = desc.workGroupSize;
-
-	initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
-		result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
-		result.descriptorSetCount, result.defaultDescriptorSet);
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.computePipelines, result));
 }
 
 GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPipelineDesc& desc)
 {
-	if (desc.rayGen.empty())
+	@autoreleasepool
 	{
-		Log::error("Ray generation shader must be provided");
-		return InvalidResourceHandle();
-	}
-
-	RayTracingPipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.bindings = desc.bindings;
-	result.maxRecursionDepth = desc.maxRecursionDepth;
-
-	result.rayGen = ShaderMTL::create(desc.rayGen);
-	if (!result.rayGen.function)
-	{
-		result.rayGen.destroy();
-		return InvalidResourceHandle();
-	}
-
-	if (!desc.miss.empty())
-	{
-		result.miss = ShaderMTL::create(desc.miss);
-	}
-
-	if (!desc.closestHit.empty())
-	{
-		result.closestHit = ShaderMTL::create(desc.closestHit);
-	}
-
-	if (!desc.anyHit.empty())
-	{
-		result.anyHit = ShaderMTL::create(desc.anyHit);
-	}
-
-	MTLComputePipelineDescriptor* pipelineDesc = [MTLComputePipelineDescriptor new];
-	pipelineDesc.computeFunction = result.rayGen.function;
-	if ([pipelineDesc respondsToSelector:@selector(setMaxCallStackDepth:)])
-	{
-		pipelineDesc.maxCallStackDepth = desc.maxRecursionDepth;
-	}
-
-	NSMutableArray<id<MTLFunction>>* linkedFunctions = [NSMutableArray new];
-	if (result.miss.function)
-	{
-		[linkedFunctions addObject:result.miss.function];
-	}
-	if (result.closestHit.function)
-	{
-		[linkedFunctions addObject:result.closestHit.function];
-	}
-	if (result.anyHit.function)
-	{
-		[linkedFunctions addObject:result.anyHit.function];
-	}
-
-	if ([linkedFunctions count] > 0)
-	{
-		MTLLinkedFunctions* linked = [MTLLinkedFunctions linkedFunctions];
-		linked.functions = linkedFunctions;
-		pipelineDesc.linkedFunctions = linked;
-	}
-	[linkedFunctions release];
-
-	NSError* error = nullptr;
-	result.rayGenPipeline = [g_metalDevice newComputePipelineStateWithDescriptor:pipelineDesc
-		options:MTLPipelineOptionNone
-		reflection:nil
-		error:&error];
-	[pipelineDesc release];
-
-	if (error)
-	{
-		Log::error("Failed to create ray tracing pipeline state: %s",
-			[error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding]);
-		result.destroy();
-		return InvalidResourceHandle();
-	}
-
-	const auto& dsetDesc = desc.bindings.descriptorSets[0];
-	for (u32 i = 0; i < GfxShaderBindingDesc::MaxDescriptorSets; ++i)
-	{
-		if (!desc.bindings.descriptorSets[i].isEmpty())
+		if (desc.rayGen.empty())
 		{
-			result.descriptorSetCount = i + 1;
+			Log::error("Ray generation shader must be provided");
+			return InvalidResourceHandle();
 		}
-	}
-	validateDefaultSetCapacity(dsetDesc);
-	result.defaultDescriptorSet = createDescriptorSet(dsetDesc);
-	result.defaultDescriptorSet.argBufferFromUploadRing = true;
 
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.rayTracingPipelines, result));
+		RayTracingPipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.bindings = desc.bindings;
+		result.maxRecursionDepth = desc.maxRecursionDepth;
+
+		result.rayGen = ShaderMTL::create(desc.rayGen);
+		if (!result.rayGen.function)
+		{
+			result.rayGen.destroy();
+			return InvalidResourceHandle();
+		}
+
+		if (!desc.miss.empty())
+		{
+			result.miss = ShaderMTL::create(desc.miss);
+		}
+
+		if (!desc.closestHit.empty())
+		{
+			result.closestHit = ShaderMTL::create(desc.closestHit);
+		}
+
+		if (!desc.anyHit.empty())
+		{
+			result.anyHit = ShaderMTL::create(desc.anyHit);
+		}
+
+		MTLComputePipelineDescriptor* pipelineDesc = [MTLComputePipelineDescriptor new];
+		pipelineDesc.computeFunction = result.rayGen.function;
+		if ([pipelineDesc respondsToSelector:@selector(setMaxCallStackDepth:)])
+		{
+			pipelineDesc.maxCallStackDepth = desc.maxRecursionDepth;
+		}
+
+		NSMutableArray<id<MTLFunction>>* linkedFunctions = [NSMutableArray new];
+		if (result.miss.function)
+		{
+			[linkedFunctions addObject:result.miss.function];
+		}
+		if (result.closestHit.function)
+		{
+			[linkedFunctions addObject:result.closestHit.function];
+		}
+		if (result.anyHit.function)
+		{
+			[linkedFunctions addObject:result.anyHit.function];
+		}
+
+		if ([linkedFunctions count] > 0)
+		{
+			MTLLinkedFunctions* linked = [MTLLinkedFunctions linkedFunctions];
+			linked.functions = linkedFunctions;
+			pipelineDesc.linkedFunctions = linked;
+		}
+		[linkedFunctions release];
+
+		NSError* error = nullptr;
+		result.rayGenPipeline = [g_metalDevice newComputePipelineStateWithDescriptor:pipelineDesc
+			options:MTLPipelineOptionNone
+			reflection:nil
+			error:&error];
+		[pipelineDesc release];
+
+		if (error)
+		{
+			Log::error("Failed to create ray tracing pipeline state: %s",
+				[error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding]);
+			result.destroy();
+			return InvalidResourceHandle();
+		}
+
+		const auto& dsetDesc = desc.bindings.descriptorSets[0];
+		for (u32 i = 0; i < GfxShaderBindingDesc::MaxDescriptorSets; ++i)
+		{
+			if (!desc.bindings.descriptorSets[i].isEmpty())
+			{
+				result.descriptorSetCount = i + 1;
+			}
+		}
+		validateDefaultSetCapacity(dsetDesc);
+		result.defaultDescriptorSet = createDescriptorSet(dsetDesc);
+		result.defaultDescriptorSet.argBufferFromUploadRing = true;
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.rayTracingPipelines, result));
+	}
 }
 
 const u8* Gfx_GetRayTracingShaderHandle(GfxRayTracingPipelineArg, GfxRayTracingShaderType, u32)
@@ -2016,7 +2029,10 @@ void TextureMTL::destroy()
 
 GfxOwn<GfxTexture> Gfx_CreateTexture(const GfxTextureDesc& desc, const GfxTextureData* data, u32 count, const void* pixels)
 {
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.textures, TextureMTL::create(desc, data, count, pixels)));
+	@autoreleasepool
+	{
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.textures, TextureMTL::create(desc, data, count, pixels)));
+	}
 }
 
 const GfxTextureDesc& Gfx_GetTextureDesc(GfxTextureArg h)
@@ -2092,34 +2108,37 @@ static MTLSamplerMipFilter convertMipFilter(GfxTextureFilter filter)
 
 GfxOwn<GfxSampler> Gfx_CreateSamplerState(const GfxSamplerDesc& desc)
 {
-	MTLSamplerDescriptor* samplerDescriptor = [MTLSamplerDescriptor new];
-
-	samplerDescriptor.supportArgumentBuffers = YES;
-
-	samplerDescriptor.sAddressMode = convertSamplerAddressMode(desc.wrapU);
-	samplerDescriptor.tAddressMode = convertSamplerAddressMode(desc.wrapV);
-	samplerDescriptor.rAddressMode = convertSamplerAddressMode(desc.wrapW);
-
-	samplerDescriptor.minFilter = convertFilter(desc.filterMin);
-	samplerDescriptor.magFilter = convertFilter(desc.filterMag);
-	samplerDescriptor.mipFilter = convertMipFilter(desc.filterMip);
-
-	samplerDescriptor.maxAnisotropy = (int)desc.anisotropy;
-
-	if (desc.compareEnable)
+	@autoreleasepool
 	{
-		samplerDescriptor.compareFunction = convertCompareFunc(desc.compareFunc);
+		MTLSamplerDescriptor* samplerDescriptor = [MTLSamplerDescriptor new];
+
+		samplerDescriptor.supportArgumentBuffers = YES;
+
+		samplerDescriptor.sAddressMode = convertSamplerAddressMode(desc.wrapU);
+		samplerDescriptor.tAddressMode = convertSamplerAddressMode(desc.wrapV);
+		samplerDescriptor.rAddressMode = convertSamplerAddressMode(desc.wrapW);
+
+		samplerDescriptor.minFilter = convertFilter(desc.filterMin);
+		samplerDescriptor.magFilter = convertFilter(desc.filterMag);
+		samplerDescriptor.mipFilter = convertMipFilter(desc.filterMip);
+
+		samplerDescriptor.maxAnisotropy = (int)desc.anisotropy;
+
+		if (desc.compareEnable)
+		{
+			samplerDescriptor.compareFunction = convertCompareFunc(desc.compareFunc);
+		}
+
+		SamplerMTL result;
+		
+		result.uniqueId = g_device->generateId();
+		result.native = [g_metalDevice newSamplerStateWithDescriptor:samplerDescriptor];
+		result.gpuResourceId = [result.native gpuResourceID]._impl;
+
+		[samplerDescriptor release];
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.samplers, result));
 	}
-
-	SamplerMTL result;
-	
-	result.uniqueId = g_device->generateId();
-	result.native = [g_metalDevice newSamplerStateWithDescriptor:samplerDescriptor];
-	result.gpuResourceId = [result.native gpuResourceID]._impl;
-
-	[samplerDescriptor release];
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.samplers, result));
 }
 
 
@@ -2151,20 +2170,21 @@ void BufferMTL::destroy()
 
 void AccelerationStructureMTL::destroy()
 {
-	[instancedAccelerationStructures release];
-	instancedAccelerationStructures = nil;
 	if (g_device)
 	{
+		g_device->enqueueDestroy(instancedAccelerationStructures);
 		g_device->enqueueDestroy(instanceBuffer);
 		g_device->enqueueDestroy(scratchBuffer);
 		g_device->enqueueDestroy(native);
 	}
 	else
 	{
+		[instancedAccelerationStructures release];
 		[instanceBuffer release];
 		[scratchBuffer release];
 		[native release];
 	}
+	instancedAccelerationStructures = nil;
 	instanceBuffer = nil;
 	scratchBuffer = nil;
 	native = nil;
@@ -2172,96 +2192,98 @@ void AccelerationStructureMTL::destroy()
 
 GfxOwn<GfxBuffer> Gfx_CreateBuffer(const GfxBufferDesc& desc, const void* data)
 {
-	const u32 bufferSize = desc.count * desc.stride;
+	@autoreleasepool
+	{
+		const u32 bufferSize = desc.count * desc.stride;
 
-	BufferMTL res;
-	res.uniqueId = g_device->generateId();
-	res.desc = desc;
-	res.size = bufferSize;
+		BufferMTL res;
+		res.uniqueId = g_device->generateId();
+		res.desc = desc;
+		res.size = bufferSize;
 
-	MTLResourceOptions options = 0;
-#if TARGET_OS_OSX
-	if (!!(desc.flags & GfxBufferFlags::CpuRead))
-	{
-		options = MTLResourceStorageModeShared;
-	}
-#elif TARGET_OS_SIMULATOR
-	// iOS simulator requires private storage for buffer-backed textures (typed buffers).
-	const bool isTypedStorage = !!(desc.flags & GfxBufferFlags::Storage) && desc.format != GfxFormat_Unknown;
-	if (isTypedStorage)
-	{
-		options = MTLResourceStorageModePrivate;
-	}
-#endif
-
-	if (bufferSize == 0)
-	{
-		// zero-length MTLBuffers are invalid
-	}
-	else if (data && !(options & MTLResourceStorageModePrivate))
-	{
-		res.native = [g_metalDevice newBufferWithBytes:data length:bufferSize options:options];
-	}
-	else
-	{
-		res.native = [g_metalDevice newBufferWithLength:bufferSize options:options];
-		if (data)
+		MTLResourceOptions options = 0;
+	#if TARGET_OS_OSX
+		if (!!(desc.flags & GfxBufferFlags::CpuRead))
 		{
-			id<MTLBuffer> staging = [g_metalDevice newBufferWithBytes:data length:bufferSize options:MTLResourceStorageModeShared];
-			id<MTLCommandBuffer> cmd = [g_device->m_commandQueue commandBuffer];
-			id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-			[blit copyFromBuffer:staging sourceOffset:0 toBuffer:res.native destinationOffset:0 size:bufferSize];
-			[blit endEncoding];
-			g_device->flushUploadCommandBuffer();
-			[cmd commit];
-			[cmd waitUntilCompleted];
-			g_device->addCompletedCommandBuffer(cmd);
-			[staging release];
+			options = MTLResourceStorageModeShared;
 		}
-		else if (res.native && g_device->m_poisonResources && !(desc.flags & GfxBufferFlags::Transient))
+	#elif TARGET_OS_SIMULATOR
+		// iOS simulator requires private storage for buffer-backed textures (typed buffers).
+		const bool isTypedStorage = !!(desc.flags & GfxBufferFlags::Storage) && desc.format != GfxFormat_Unknown;
+		if (isTypedStorage)
 		{
-			if (void* contents = [res.native contents])
-			{
-				std::memset(contents, GfxPoisonByte, bufferSize);
-			}
-			else
-			{
-				id<MTLBlitCommandEncoder> fill = [g_device->uploadCommandBuffer() blitCommandEncoder];
-				[fill fillBuffer:res.native range:NSMakeRange(0, bufferSize) value:GfxPoisonByte];
-				[fill endEncoding];
-			}
+			options = MTLResourceStorageModePrivate;
 		}
-	}
+	#endif
 
-#if TARGET_OS_SIMULATOR
-	if (isTypedStorage && desc.hostVisible)
-	{
-		res.stagingBuffer = [g_metalDevice newBufferWithLength:bufferSize options:MTLResourceStorageModeShared];
-	}
-#endif
-
-	if (desc.debugName)
-	{
-		res.native.label = [NSString stringWithUTF8String:desc.debugName];
-	}
-
-	if (!!(desc.flags & GfxBufferFlags::Index))
-	{
-		if(desc.format == GfxFormat_R32_Uint)
+		if (bufferSize == 0)
 		{
-			res.indexType = MTLIndexTypeUInt32;
+			// zero-length MTLBuffers are invalid
 		}
-		else if(desc.format == GfxFormat_R16_Uint)
+		else if (data && !(options & MTLResourceStorageModePrivate))
 		{
-			res.indexType = MTLIndexTypeUInt16;
+			res.native = [g_metalDevice newBufferWithBytes:data length:bufferSize options:options];
 		}
 		else
 		{
-			Log::error("Index buffer format must be R32_Uint or R16_Uint");
+			res.native = [g_metalDevice newBufferWithLength:bufferSize options:options];
+			if (data)
+			{
+				id<MTLBuffer> staging = [g_metalDevice newBufferWithBytes:data length:bufferSize options:MTLResourceStorageModeShared];
+				id<MTLCommandBuffer> cmd = [g_device->m_commandQueue commandBuffer];
+				id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+				[blit copyFromBuffer:staging sourceOffset:0 toBuffer:res.native destinationOffset:0 size:bufferSize];
+				[blit endEncoding];
+				commitCreationCommandBuffer(cmd);
+				[staging release];
+			}
+			else if (res.native && g_device->m_poisonResources && !(desc.flags & GfxBufferFlags::Transient))
+			{
+				if (void* contents = [res.native contents])
+				{
+					std::memset(contents, GfxPoisonByte, bufferSize);
+				}
+				else
+				{
+					id<MTLCommandBuffer> cmd = [g_device->m_commandQueue commandBuffer];
+					id<MTLBlitCommandEncoder> fill = [cmd blitCommandEncoder];
+					[fill fillBuffer:res.native range:NSMakeRange(0, bufferSize) value:GfxPoisonByte];
+					[fill endEncoding];
+					commitCreationCommandBuffer(cmd);
+				}
+			}
 		}
-	}
 
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.buffers, res));
+	#if TARGET_OS_SIMULATOR
+		if (isTypedStorage && desc.hostVisible)
+		{
+			res.stagingBuffer = [g_metalDevice newBufferWithLength:bufferSize options:MTLResourceStorageModeShared];
+		}
+	#endif
+
+		if (desc.debugName)
+		{
+			res.native.label = [NSString stringWithUTF8String:desc.debugName];
+		}
+
+		if (!!(desc.flags & GfxBufferFlags::Index))
+		{
+			if(desc.format == GfxFormat_R32_Uint)
+			{
+				res.indexType = MTLIndexTypeUInt32;
+			}
+			else if(desc.format == GfxFormat_R16_Uint)
+			{
+				res.indexType = MTLIndexTypeUInt16;
+			}
+			else
+			{
+				Log::error("Index buffer format must be R32_Uint or R16_Uint");
+			}
+		}
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.buffers, res));
+	}
 }
 
 GfxMappedBuffer Gfx_MapBuffer(GfxBufferArg vb, u32 offset, u32 size)
@@ -2279,7 +2301,6 @@ GfxMappedBuffer Gfx_MapBuffer(GfxBufferArg vb, u32 offset, u32 size)
 		id<MTLBlitCommandEncoder> blit = [syncCommandBuffer blitCommandEncoder];
 		[blit synchronizeResource:buffer.native];
 		[blit endEncoding];
-		g_device->flushUploadCommandBuffer();
 		[syncCommandBuffer commit];
 		[syncCommandBuffer waitUntilCompleted];
 		g_device->addCompletedCommandBuffer(syncCommandBuffer);
@@ -2294,7 +2315,6 @@ GfxMappedBuffer Gfx_MapBuffer(GfxBufferArg vb, u32 offset, u32 size)
 		id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
 		[blit copyFromBuffer:buffer.native sourceOffset:buffer.offset toBuffer:buffer.stagingBuffer destinationOffset:0 size:bufferSize];
 		[blit endEncoding];
-		g_device->flushUploadCommandBuffer();
 		[cmd commit];
 		[cmd waitUntilCompleted];
 		g_device->addCompletedCommandBuffer(cmd);
@@ -2419,14 +2439,17 @@ void GfxDevice::sealDestructionEpoch(GfxProgressId progressId)
 		m_usedUploadChunks = {};
 	}
 
-	if (m_pendingDestructionQueue.empty())
-	{
-		return;
-	}
 	DestructionEpoch epoch;
 	epoch.progressId = progressId;
-	epoch.queue = std::move(m_pendingDestructionQueue);
-	m_destructionEpochs.push_back(std::move(epoch));
+	{
+		const std::lock_guard<std::mutex> lock(m_pendingDestructionMutex);
+		std::swap(epoch.queue.objects, m_pendingDestruction.objects);
+	}
+
+	if (!epoch.queue.objects.empty())
+	{
+		m_destructionEpochs.push_back(std::move(epoch));
+	}
 }
 
 void GfxDevice::drainCompletedDestructionEpochs()
@@ -2783,41 +2806,44 @@ static bool findOrAppendInstanceAccelerationStructure(
 
 GfxOwn<GfxAccelerationStructure> Gfx_CreateAccelerationStructure(const GfxAccelerationStructureDesc& desc)
 {
-	AccelerationStructureMTL result;
-	result.uniqueId = g_device->generateId();
-	result.type = desc.type;
-	result.instanceCount = desc.instanceCount;
-
-	if (desc.type == GfxAccelerationStructureType::BottomLevel)
+	@autoreleasepool
 	{
-		result.geometries.resize(desc.geometryCount);
-		for (u32 i = 0; i < desc.geometryCount; ++i)
+		AccelerationStructureMTL result;
+		result.uniqueId = g_device->generateId();
+		result.type = desc.type;
+		result.instanceCount = desc.instanceCount;
+
+		if (desc.type == GfxAccelerationStructureType::BottomLevel)
 		{
-			result.geometries[i] = desc.geometries[i];
+			result.geometries.resize(desc.geometryCount);
+			for (u32 i = 0; i < desc.geometryCount; ++i)
+			{
+				result.geometries[i] = desc.geometries[i];
+			}
+
+			MTLPrimitiveAccelerationStructureDescriptor* accelDesc =
+			    createPrimitiveAccelerationStructureDescriptor(result.geometries);
+			ensureAccelerationStructureResources(result, accelDesc);
+		}
+		else if (desc.type == GfxAccelerationStructureType::TopLevel)
+		{
+			MTLInstanceAccelerationStructureDescriptor* accelDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+			accelDesc.instanceCount = desc.instanceCount;
+			accelDesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+			accelDesc.instancedAccelerationStructures = [NSArray array];
+			if ([accelDesc respondsToSelector:@selector(setInstanceDescriptorType:)])
+			{
+				accelDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+			}
+			ensureAccelerationStructureResources(result, accelDesc);
+		}
+		else
+		{
+			Log::error("Unexpected acceleration structure type");
 		}
 
-		MTLPrimitiveAccelerationStructureDescriptor* accelDesc =
-		    createPrimitiveAccelerationStructureDescriptor(result.geometries);
-		ensureAccelerationStructureResources(result, accelDesc);
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.accelerationStructures, result));
 	}
-	else if (desc.type == GfxAccelerationStructureType::TopLevel)
-	{
-		MTLInstanceAccelerationStructureDescriptor* accelDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
-		accelDesc.instanceCount = desc.instanceCount;
-		accelDesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
-		accelDesc.instancedAccelerationStructures = [NSArray array];
-		if ([accelDesc respondsToSelector:@selector(setInstanceDescriptorType:)])
-		{
-			accelDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
-		}
-		ensureAccelerationStructureResources(result, accelDesc);
-	}
-	else
-	{
-		Log::error("Unexpected acceleration structure type");
-	}
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.accelerationStructures, result));
 }
 
 u64 Gfx_GetAccelerationStructureHandle(GfxAccelerationStructureArg h)
@@ -4140,18 +4166,11 @@ static void poisonTexture(const TextureMTL& texture)
 	const Tuple3u         size      = mipExtent(desc, 0);
 	const u64             sliceSize = u64(rowBytes(desc.format, size.x)) * divUp(size.y, blockSide(desc.format));
 
-	id<MTLCommandBuffer> commandBuffer = g_device->uploadCommandBuffer();
-	if (!g_device->m_poisonBuffer || [g_device->m_poisonBuffer length] < sliceSize)
-	{
-		if (g_device->m_poisonBuffer)
-		{
-			g_device->enqueueDestroy(g_device->m_poisonBuffer);
-		}
-		g_device->m_poisonBuffer = [g_metalDevice newBufferWithLength:sliceSize options:MTLResourceStorageModePrivate];
-		id<MTLBlitCommandEncoder> fill = [commandBuffer blitCommandEncoder];
-		[fill fillBuffer:g_device->m_poisonBuffer range:NSMakeRange(0, sliceSize) value:GfxPoisonByte];
-		[fill endEncoding];
-	}
+	id<MTLCommandBuffer> commandBuffer = [g_device->m_commandQueue commandBuffer];
+	id<MTLBuffer>        poisonBuffer  = [g_metalDevice newBufferWithLength:sliceSize options:MTLResourceStorageModePrivate];
+	id<MTLBlitCommandEncoder> fill = [commandBuffer blitCommandEncoder];
+	[fill fillBuffer:poisonBuffer range:NSMakeRange(0, sliceSize) value:GfxPoisonByte];
+	[fill endEncoding];
 
 	id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
 	for (u32 mip = 0; mip < u32(texture.native.mipmapLevelCount); ++mip)
@@ -4163,7 +4182,7 @@ static void poisonTexture(const TextureMTL& texture)
 		{
 			for (u32 z = 0; z < extent.z; ++z)
 			{
-				[blit copyFromBuffer:g_device->m_poisonBuffer
+				[blit copyFromBuffer:poisonBuffer
 				           sourceOffset:0
 				      sourceBytesPerRow:rowSize
 				    sourceBytesPerImage:desc.type == TextureType::Tex3D ? slabSize : 0
@@ -4176,6 +4195,9 @@ static void poisonTexture(const TextureMTL& texture)
 		}
 	}
 	[blit endEncoding];
+
+	commitCreationCommandBuffer(commandBuffer);
+	[poisonBuffer release];
 }
 
 void Gfx_SetViewport(GfxContext* rc, const GfxViewport& viewport)
@@ -4746,9 +4768,12 @@ static DescriptorSetMTL createDescriptorSet(const GfxDescriptorSetDesc& desc)
 
 GfxOwn<GfxDescriptorSet> Gfx_CreateDescriptorSet(const GfxDescriptorSetDesc& desc)
 {
-	return GfxDevice::makeOwn(
-	  retainResource(g_device->m_resources.descriptorSets,
-					 createDescriptorSet(desc)));
+	@autoreleasepool
+	{
+		return GfxDevice::makeOwn(
+		  retainResource(g_device->m_resources.descriptorSets,
+						 createDescriptorSet(desc)));
+	}
 }
 
 
@@ -4946,10 +4971,7 @@ static void updateDescriptorSet(DescriptorSetMTL& ds,
 		id<MTLTexture> tex = [buf.native newTextureWithDescriptor:texDesc offset:buf.offset bytesPerRow:bytesPerRow];
 		[texDesc release];
 
-		if (ds.typedBufferTextures[i])
-		{
-			[ds.typedBufferTextures[i] release];
-		}
+		g_device->enqueueDestroy(ds.typedBufferTextures[i]);
 		ds.typedBufferTextures[i] = tex;
 
 		writer.setTexture(tex, idxOffset + i);
@@ -4974,15 +4996,25 @@ void Gfx_UpdateDescriptorSet(GfxDescriptorSetArg d,
 	 const GfxBuffer* storageBuffers,
 	 const GfxAccelerationStructure* accelStructures)
 {
-	DescriptorSetMTL& ds = g_device->m_resources.descriptorSets[d];
-	updateDescriptorSet(ds, constantBuffers, 0, samplers, textures, storageImages, storageBuffers, accelStructures);
+	@autoreleasepool
+	{
+		DescriptorSetMTL& ds = g_device->m_resources.descriptorSets[d];
+		updateDescriptorSet(ds, constantBuffers, 0, samplers, textures, storageImages, storageBuffers, accelStructures);
+	}
 }
 
 void DescriptorSetMTL::destroy()
 {
 	for (id<MTLTexture> tex : typedBufferTextures)
 	{
-		[tex release];
+		if (g_device)
+		{
+			g_device->enqueueDestroy(tex);
+		}
+		else
+		{
+			[tex release];
+		}
 	}
 	typedBufferTextures.clear();
 

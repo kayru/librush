@@ -16,6 +16,8 @@
 #include "UtilRangeAllocator.h"
 #include "UtilString.h"
 
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +29,7 @@ namespace Rush
 struct DescriptorPoolVK;
 
 struct DestructionQueueVK;
+struct DeviceWorkVK;
 
 struct DestructionEpoch
 {
@@ -275,6 +278,8 @@ private:
 	VkDeviceMemory allocateMemory(const Request& request, u64 size, u8** outMapped);
 	void           freeMemory(VkDeviceMemory memory, u8* mapped);
 
+	std::mutex         m_mutex;
+	std::mutex         m_growthMutex;
 	std::vector<Block> m_pools[VK_MAX_MEMORY_TYPES * 2];
 };
 
@@ -350,15 +355,13 @@ public:
 	u32 uploadMemoryType(u32 memoryTypeBits);
 	u32 readbackMemoryType(u32 memoryTypeBits, bool* outNonCoherent);
 
-	void flushUploadContext(GfxContext* dependentContext = nullptr, bool waitForCompletion = false);
-
 	void captureScreenshot(VkSemaphore signalSemaphore);
 
 	struct FrameBufferKey
 	{
 		VkRenderPass renderPass;
-		u32          depthBufferId;
-		u32          colorBufferId[GfxPassDesc::MaxTargets];
+		u64          depthBufferId;
+		u64          colorBufferId[GfxPassDesc::MaxTargets];
 
 		bool operator==(const FrameBufferKey& other) const
 		{
@@ -470,14 +473,17 @@ public:
 
 	VkSemaphore m_progressSemaphore = VK_NULL_HANDLE;
 	u64         m_nextProgressId  = 1;
+	VkSemaphore m_uploadSemaphore   = VK_NULL_HANDLE;
+	u64         m_uploadValue       = 0;
 
 	std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKey::Hash>    m_renderPasses;
 	std::unordered_map<FrameBufferKey, VkFramebuffer, FrameBufferKey::Hash> m_frameBuffers;
 	std::unordered_map<DescriptorSetLayoutKey, VkDescriptorSetLayout, DescriptorSetLayoutKey::Hash> m_descriptorSetLayouts;
 	std::unordered_map<VkDescriptorSetLayout, VkDescriptorUpdateTemplate> m_defaultSetTemplates;
+	std::mutex m_cacheMutex;
 
 	// bumped on resource destruction
-	u64 m_resourceGeneration = 1;
+	std::atomic<u64> m_resourceGeneration = 1;
 
 	VkDescriptorUpdateTemplate getDefaultSetTemplate(VkDescriptorSetLayout layout, const GfxDescriptorSetDesc& desc);
 
@@ -564,14 +570,17 @@ public:
 
 	DynamicArray<DestructionEpoch> m_destructionEpochs;
 	UniquePtr<DestructionQueueVK>  m_pendingDestructionQueue;
+	// One lock for both keeps each creation upload ahead of the destruction of its target
+	std::mutex                     m_deviceWorkMutex;
+	UniquePtr<DeviceWorkVK>        m_queuedWork;
+	UniquePtr<DeviceWorkVK>        m_drainedWork;
 
 	MemoryAllocatorVK m_transientLocalAllocator;
 	MemoryAllocatorVK m_transientHostAllocator;
 	DeviceMemoryVK    m_deviceMemory;
 
-	u32 m_uniqueResourceCounter = 1;
-	u32 m_frameCount            = 0;
-	u64 m_imageLayoutChanges    = 0;
+	std::atomic<u32> m_frameCount         = 0;
+	u64              m_imageLayoutChanges = 0;
 
 	GfxStats m_stats;
 
@@ -621,8 +630,6 @@ public:
 	u64             m_clockCpuNs       = 0;
 	bool            m_clockEstimated   = false;
 	u32             m_framesSinceCalibration = 0;
-
-	GfxContext* m_currentUploadContext = nullptr;
 
 	DynamicArray<GfxContext*> m_freeContexts[u32(GfxContextType::count)];
 
@@ -766,6 +773,8 @@ public:
 	void endBuild();
 	void submit(VkQueue queue, VkSemaphore timelineSemaphore = VK_NULL_HANDLE, u64 timelineValue = 0,
 	    VkSemaphore binarySemaphore = VK_NULL_HANDLE);
+	void submitCommands(
+	    VkQueue queue, VkSemaphore timelineSemaphore, u64 timelineValue, VkSemaphore binarySemaphore, u64 uploadWaitValue);
 	void split();
 	void addDependency(VkSemaphore waitSemaphore, VkPipelineStageFlags waitDstStageMask);
 

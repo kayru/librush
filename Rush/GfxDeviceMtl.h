@@ -28,7 +28,7 @@ namespace Rush
 
 struct ShaderMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 
 	id<MTLLibrary> library = nil;
 	id<MTLFunction> function = nil;
@@ -39,7 +39,7 @@ struct ShaderMTL : GfxRefCount
 
 struct BufferMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 	id<MTLBuffer> native = nil;
 	id<MTLBuffer> stagingBuffer = nil; // shared-mode buffer for readback of private buffers
 	u64 offset = 0;
@@ -55,7 +55,7 @@ struct BufferMTL : GfxRefCount
 
 struct AccelerationStructureMTL : GfxResourceBase
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 	GfxAccelerationStructureType type = GfxAccelerationStructureType::BottomLevel;
 	u32 instanceCount = 0;
 
@@ -79,7 +79,7 @@ struct QueryPoolMTL : GfxResourceBase
 
 struct DescriptorSetMTL : GfxRefCount
 {
-	u32                      uniqueId = 0;
+	u64                      uniqueId = 0;
 	GfxDescriptorSetDesc     desc;
 	DynamicArray<u64>        constantBufferOffsets;
 	DynamicArray<GfxBuffer>  constantBuffers;
@@ -101,7 +101,7 @@ struct DescriptorSetMTL : GfxRefCount
 
 struct RenderPipelineMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 
 	GfxRenderPipelineDesc desc;
 
@@ -125,7 +125,7 @@ struct RenderPipelineMTL : GfxRefCount
 
 struct ComputePipelineMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 
 	GfxComputePipelineDesc desc;
 
@@ -147,7 +147,7 @@ struct ComputePipelineMTL : GfxRefCount
 
 struct RayTracingPipelineMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 
 	GfxShaderBindingDesc bindings;
 	u32 maxRecursionDepth = 1;
@@ -167,7 +167,7 @@ struct RayTracingPipelineMTL : GfxRefCount
 
 struct TextureMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 	id<MTLTexture> native = nil;
 	u64 gpuResourceId = 0;
 	u64 residentEncoder = 0;
@@ -180,7 +180,7 @@ struct TextureMTL : GfxRefCount
 
 struct SamplerMTL : GfxRefCount
 {
-	u32 uniqueId = 0;
+	u64 uniqueId = 0;
 	id<MTLSamplerState> native = nil;
 	u64 gpuResourceId = 0;
 	void destroy();
@@ -193,7 +193,7 @@ public:
 	GfxDevice(Window* window, const GfxConfig& cfg);
 	~GfxDevice();
 
-	u32 generateId();
+	u64 generateId();
 
 	void beginFrame();
 	void applyOutputMode();
@@ -345,7 +345,7 @@ public:
 	GfxDisplayTiming m_displayTiming;
 	void updateDisplayTiming();
 
-	u32 m_uniqueResourceCounter = 1;
+	std::atomic<u64> m_uniqueResourceCounter = 1;
 	u64 m_encoderSerialCounter = 0;
 	bool m_directArgumentBuffers = false; // tier 2
 
@@ -413,17 +413,20 @@ public:
 	UploadAllocation allocateUpload(u64 size, u64 alignment);
 
 	bool                        m_poisonResources     = false;
-	id<MTLCommandBuffer>        m_uploadCommandBuffer = nil;
-	id<MTLBuffer>               m_poisonBuffer        = nil;
 	id<MTLComputePipelineState> m_fillBufferPipeline  = nil;
 
-	id<MTLCommandBuffer> uploadCommandBuffer();
-	void                 flushUploadCommandBuffer();
-
-	DestructionQueue m_pendingDestructionQueue;
+	std::mutex                     m_pendingDestructionMutex;
+	DestructionQueue               m_pendingDestruction;
 	DynamicArray<DestructionEpoch> m_destructionEpochs;
 
-	void enqueueDestroy(id obj) { m_pendingDestructionQueue.push(obj); }
+	void enqueueDestroy(id obj)
+	{
+		if (obj)
+		{
+			const std::lock_guard<std::mutex> lock(m_pendingDestructionMutex);
+			m_pendingDestruction.objects.push_back(obj);
+		}
+	}
 	void sealDestructionEpoch(GfxProgressId progressId);
 	void drainCompletedDestructionEpochs();
 };
