@@ -10,7 +10,6 @@
 #include <unistd.h>
 #include <cmath>
 #include <cstdlib>
-#include <mach/mach_time.h>
 
 using namespace Rush;
 
@@ -165,15 +164,7 @@ static void sleepUntilFrameStart()
 		return;
 	}
 
-	static const mach_timebase_info_data_t timebase = []
-	{
-		mach_timebase_info_data_t info = {};
-		mach_timebase_info(&info);
-		return info;
-	}();
-
-	const u64 waitTicks = u64(__uint128_t(start - now) * timebase.denom / timebase.numer);
-	mach_wait_until(mach_absolute_time() + waitTicks);
+	Timer::sleepNs(start - now);
 }
 
 static void waitForActivity(double timeoutSeconds)

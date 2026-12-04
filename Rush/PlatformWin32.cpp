@@ -136,22 +136,7 @@ static void sleepUntilFrameStart()
 		return;
 	}
 
-	static const HANDLE timer = []
-	{
-		const HANDLE highResolution = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-		return highResolution ? highResolution : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-	}();
-	if (!timer)
-	{
-		return;
-	}
-
-	LARGE_INTEGER due;
-	due.QuadPart = -LONGLONG((start - now) / 100);
-	if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
-	{
-		WaitForSingleObject(timer, INFINITE);
-	}
+	Timer::sleepNs(start - now);
 }
 
 static PlatformCallback_Update g_onUpdate     = nullptr;

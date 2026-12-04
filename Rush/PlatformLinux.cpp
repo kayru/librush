@@ -15,7 +15,6 @@
 #include <errno.h>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <time.h>
 
 namespace Rush
 {
@@ -106,10 +105,7 @@ static void sleepUntilFrameStart()
 		return;
 	}
 
-	const timespec until = {time_t(start / 1'000'000'000), long(start % 1'000'000'000)};
-	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR)
-	{
-	}
+	Timer::sleepNs(start - now);
 }
 
 static void waitForActivity(double timeoutSeconds)

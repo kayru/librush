@@ -19,6 +19,7 @@ public:
 	u64 ticksPerSecond() const;
 
 	static u64 nowNs(); // std::chrono::steady_clock
+	static void sleepNs(u64 ns);
 
 	static const Timer global;
 
