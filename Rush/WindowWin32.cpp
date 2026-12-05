@@ -509,7 +509,7 @@ void WindowWin32::warpCursor(Vec2 clientPos)
 
 Vec2 WindowWin32::lockAnchor() const
 {
-	return m_mouseLockMode == MouseLock::Pinned ? pinnedCursorPos() : Vec2(float(m_size.x / 2), float(m_size.y / 2));
+	return m_mouseLockMode == MouseLock::Pinned && !m_pinnedPastEdge ? pinnedCursorPos() : Vec2(float(m_size.x / 2), float(m_size.y / 2));
 }
 
 void WindowWin32::applyMouseLock(bool state)
@@ -539,6 +539,7 @@ void WindowWin32::applyMouseLock(bool state)
 			registerRawMouse(RIDEV_REMOVE, nullptr);
 		}
 		ClipCursor(nullptr);
+		setPinnedPastEdge(false);
 
 		POINT restorePos;
 		restorePos.x = (LONG)m_preLockMousePos.x;
@@ -550,6 +551,15 @@ void WindowWin32::applyMouseLock(bool state)
 		{
 			ShowCursor(TRUE);
 		}
+	}
+}
+
+void WindowWin32::setPinnedPastEdge(bool state)
+{
+	if (state != m_pinnedPastEdge)
+	{
+		m_pinnedPastEdge = state;
+		ShowCursor(state ? FALSE : TRUE);
 	}
 }
 
@@ -580,6 +590,11 @@ void WindowWin32::processMouseEvent(UINT message, WPARAM wparam, LPARAM lparam)
 			if (m_mouseLockMode != MouseLock::Look && (delta.x != 0.0f || delta.y != 0.0f))
 			{
 				processInput(WindowEvent::MouseMove(m_mouse.pos + delta));
+				if (m_mouseLockMode == MouseLock::Pinned)
+				{
+					const Vec2 pinned = pinnedCursorPos();
+					setPinnedPastEdge(pinned.x != m_mouse.pos.x || pinned.y != m_mouse.pos.y);
+				}
 				warpCursor(lockAnchor());
 			}
 			return;
