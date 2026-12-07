@@ -635,6 +635,22 @@ bool WindowMac::isContentMouseDown(NSEvent* event) const
 	return NSPointInRect(pos, [contentView bounds]);
 }
 
+Vec2 WindowMac::contentMousePos(NSEvent* event) const
+{
+	if (m_mouseLocked || [event window] != m_nativeWindow || !m_nativeWindow)
+	{
+		return m_mouse.pos;
+	}
+
+	NSPoint location = [event locationInWindow];
+	if (NSView* contentView = [m_nativeWindow contentView])
+	{
+		location = [contentView convertPoint:location fromView:nil];
+	}
+	const Tuple2i size = getSize();
+	return Vec2(clamp((float)location.x, 0.0f, (float)size.x), clamp((float)size.y - (float)location.y, 0.0f, (float)size.y));
+}
+
 namespace
 {
 struct Modifier
@@ -719,32 +735,12 @@ bool WindowMac::processEvent(NSEvent* event)
 		case NSEventTypeOtherMouseDragged:
 		case NSEventTypeMouseMoved:
 		{
-			Vec2 pos;
-			if (m_mouseLocked)
+			if (!m_mouseLocked && [event window] != m_nativeWindow)
 			{
-				pos = m_mouse.pos + Vec2((float)[event deltaX], (float)[event deltaY]);
+				return false;
 			}
-			else
-			{
-				if ([event window] != m_nativeWindow)
-				{
-					return false;
-				}
 
-				NSPoint mouseLocation = [event locationInWindow];
-				if (m_nativeWindow)
-				{
-					NSView* contentView = [m_nativeWindow contentView];
-					if (contentView)
-					{
-						mouseLocation = [contentView convertPoint:mouseLocation fromView:nil];
-					}
-				}
-				const Tuple2i size = getSize();
-				const float xPos = clamp((float)mouseLocation.x, 0.0f, (float)size.x);
-				const float yPos = clamp((float)size.y - (float)mouseLocation.y, 0.0f, (float)size.y);
-				pos = Vec2(xPos, yPos);
-			}
+			const Vec2 pos = m_mouseLocked ? m_mouse.pos + Vec2((float)[event deltaX], (float)[event deltaY]) : contentMousePos(event);
 			processInput(WindowEvent::MouseMove(pos));
 			if (m_mouseLocked && m_mouseLockMode == MouseLock::Pinned && m_nativeWindow)
 			{
@@ -767,7 +763,7 @@ bool WindowMac::processEvent(NSEvent* event)
 			{
 				return false;
 			}
-			processInput(WindowEvent::MouseDown(m_mouse.pos, (u32)button));
+			processInput(WindowEvent::MouseDown(contentMousePos(event), (u32)button));
 			return true;
 		}
 		case NSEventTypeLeftMouseUp:
@@ -777,7 +773,7 @@ bool WindowMac::processEvent(NSEvent* event)
 			const NSInteger button = [event buttonNumber];
 			if (button >= 0)
 			{
-				processInput(WindowEvent::MouseUp(m_mouse.pos, (u32)button));
+				processInput(WindowEvent::MouseUp(contentMousePos(event), (u32)button));
 			}
 			return true;
 		}

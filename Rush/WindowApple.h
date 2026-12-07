@@ -93,6 +93,7 @@ public:
 private:
 	void applyMouseLock(bool state) override;
 	bool isContentMouseDown(NSEvent* event) const;
+	Vec2 contentMousePos(NSEvent* event) const;
 
 	NSWindow* m_nativeWindow = nullptr;
 	Vec2 m_windowedFrameOrigin = Vec2(0.0f);
