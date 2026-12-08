@@ -200,8 +200,48 @@ void Platform_NotifyActivity()
 	}
 }
 
+static PlatformCallback_Update g_onUpdate     = nullptr;
+static void*                   g_onUpdateData = nullptr;
+static bool                    g_inFrame      = false;
+
+static void runFrame()
+{
+	g_inFrame = true;
+	if (g_mainWindow)
+	{
+		g_mainWindow->pollEvents();
+	}
+
+	Gfx_BeginFrame();
+	if (g_onUpdate)
+	{
+		g_onUpdate(g_onUpdateData);
+	}
+	Gfx_EndFrame();
+	Gfx_Present();
+	g_inFrame = false;
+}
+
+// AppKit runs its own event loop while a window edge is dragged, so the window renders frames from inside it
+void runLiveResizeFrame()
+{
+	if (g_inFrame || !g_onUpdate || Platform_IsExitRequested())
+	{
+		return;
+	}
+
+	@autoreleasepool
+	{
+		takeNextFrameStart();
+		runFrame();
+	}
+}
+
 void Platform_Run(PlatformCallback_Update onUpdate, void* userData)
 {
+	g_onUpdate     = onUpdate;
+	g_onUpdateData = userData;
+
 	@autoreleasepool
 	{
 		[NSApplication sharedApplication];
@@ -274,18 +314,7 @@ void Platform_Run(PlatformCallback_Update onUpdate, void* userData)
 					[NSApp updateWindows];
 				}
 
-				if (g_mainWindow)
-				{
-					g_mainWindow->pollEvents();
-				}
-
-				Gfx_BeginFrame();
-				if (onUpdate)
-				{
-					onUpdate(userData);
-				}
-				Gfx_EndFrame();
-				Gfx_Present();
+				runFrame();
 
 				if (const double timeout = takeActivityTimeout(); timeout >= 0.0)
 				{

@@ -16,6 +16,11 @@ using namespace Rush;
 #include <cmath>
 #include <iterator>
 
+namespace Rush
+{
+void runLiveResizeFrame();
+} // namespace Rush
+
 @interface RushWindow: NSWindow
 {
 	@public WindowMac* parent;
@@ -112,7 +117,14 @@ using namespace Rush;
 
 - (void)windowDidResize:(NSNotification*)notification
 {
-	RUSH_UNUSED(notification);
+	RushWindow* window = notification.object;
+	if (![window inLiveResize])
+	{
+		return;
+	}
+
+	window->parent->updateResolutionScale();
+	Rush::runLiveResizeFrame();
 }
 
 - (void)windowDidEndLiveResize:(NSNotification*)notification
