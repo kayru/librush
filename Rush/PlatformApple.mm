@@ -222,8 +222,8 @@ static void runFrame()
 	g_inFrame = false;
 }
 
-// AppKit runs its own event loop while a window edge is dragged, so the window renders frames from inside it
-void runLiveResizeFrame()
+// AppKit runs its own event loop while it tracks a resize, a window move or a menu, so frames render from inside it
+void runModalFrame()
 {
 	if (g_inFrame || !g_onUpdate || Platform_IsExitRequested())
 	{

@@ -661,6 +661,8 @@ GfxProgressId Gfx_Present()
 	timing.closeOpenScopes(GfxContextType::Graphics, []() { return g_device->timingBoundary(); });
 
 	g_device->m_lastPresentId = 0;
+	const id<MTLCommandBuffer> commandBuffer = g_device->m_commandBuffer;
+	const id<CAMetalDrawable> transactionDrawable = !g_device->m_headless && g_device->m_metalLayer.presentsWithTransaction ? g_device->m_drawable : nil;
 	if (!g_device->m_headless && g_device->m_drawable)
 	{
 		const u64 presentId = g_device->m_nextPresentId++;
@@ -683,13 +685,21 @@ GfxProgressId Gfx_Present()
 			--feedback->inFlight;
 		}];
 #endif
-		[g_device->m_commandBuffer presentDrawable:g_device->m_drawable];
+		if (!transactionDrawable)
+		{
+			[g_device->m_commandBuffer presentDrawable:g_device->m_drawable];
+		}
 	}
 
 	const u64 progressValue = g_device->m_nextProgressId++;
 	[g_device->m_commandBuffer encodeSignalEvent:g_device->m_progressEvent value:progressValue];
 	g_device->popCommandBufferMarkers();
 	g_device->commitCommandBuffer(g_device->m_commandBuffer, "present");
+	if (transactionDrawable)
+	{
+		[commandBuffer waitUntilScheduled];
+		[transactionDrawable present];
+	}
 
 	g_device->sealDestructionEpoch(GfxProgressId{progressValue});
 

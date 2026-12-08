@@ -4,6 +4,7 @@
 
 #if defined(RUSH_PLATFORM_MAC) || defined(RUSH_PLATFORM_IOS)
 
+#import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 using namespace Rush;
@@ -18,16 +19,24 @@ using namespace Rush;
 
 namespace Rush
 {
-void runLiveResizeFrame();
+void runModalFrame();
 } // namespace Rush
 
 @interface RushWindow: NSWindow
 {
 	@public WindowMac* parent;
+	@public CADisplayLink* trackingLink;
 }
+- (void)trackingTick:(CADisplayLink*)link;
 @end
 
 @implementation RushWindow
+- (void)trackingTick:(CADisplayLink*)link
+{
+	RUSH_UNUSED(link);
+	parent->updateResolutionScale();
+	Rush::runModalFrame();
+}
 @end
 
 @interface WindowMacInternal : NSObject<NSWindowDelegate>
@@ -41,6 +50,7 @@ void runLiveResizeFrame();
 - (void)windowWillClose:(NSNotification*)notification;
 - (BOOL)windowShouldClose:(NSWindow*)window;
 - (void)windowDidResize:(NSNotification*)notification;
+- (void)windowWillStartLiveResize:(NSNotification*)notification;
 - (void)windowDidEndLiveResize:(NSNotification*)notification;
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification;
 - (void)windowDidBecomeKey:(NSNotification *)notification;
@@ -124,12 +134,19 @@ void runLiveResizeFrame();
 	}
 
 	window->parent->updateResolutionScale();
-	Rush::runLiveResizeFrame();
+	Rush::runModalFrame();
+}
+
+- (void)windowWillStartLiveResize:(NSNotification*)notification
+{
+	RushWindow* window = notification.object;
+	window->parent->getMetalLayer().presentsWithTransaction = YES;
 }
 
 - (void)windowDidEndLiveResize:(NSNotification*)notification
 {
 	RushWindow* window = notification.object;
+	window->parent->getMetalLayer().presentsWithTransaction = NO;
 	window->parent->updateResolutionScale();
 	// Live resize eats the mouse-up
 	window->parent->releaseMouseButtons((u32)[NSEvent pressedMouseButtons]);
@@ -413,8 +430,12 @@ WindowMac::WindowMac(const WindowDesc& desc)
 	m_metalLayer = [CAMetalLayer layer];
 	m_metalLayer.needsDisplayOnBoundsChange = YES;
 	m_metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+	m_metalLayer.contentsGravity = kCAGravityTopLeft;
 	[window.contentView setLayer:m_metalLayer];
 	updateResolutionScale();
+
+	window->trackingLink = [[window.contentView displayLinkWithTarget:window selector:@selector(trackingTick:)] retain];
+	[window->trackingLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSEventTrackingRunLoopMode];
 
 	if (desc.fullScreen)
 	{
@@ -429,6 +450,10 @@ WindowMac::WindowMac(const WindowDesc& desc)
 
 WindowMac::~WindowMac()
 {
+	RushWindow* window = (RushWindow*)m_nativeWindow;
+	[window->trackingLink invalidate];
+	[window->trackingLink release];
+	window->trackingLink = nil;
 	[m_nativeWindow close];
 }
 
