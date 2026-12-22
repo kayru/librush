@@ -8,9 +8,11 @@
 #define VK_ENABLE_BETA_EXTENSIONS
 #endif
 
+#include "GfxResource.h"
 #include "GfxTiming.h"
 #include "Window.h"
 #include "UtilArray.h"
+#include "UtilResourcePool.h"
 #include "UtilHash.h"
 #include "UtilMemory.h"
 #include "UtilRangeAllocator.h"
@@ -471,8 +473,10 @@ public:
 	VkSemaphore m_progressSemaphore = VK_NULL_HANDLE;
 	u64         m_nextProgressId  = 1;
 
-	std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKey::Hash>    m_renderPasses;
 	std::unordered_map<FrameBufferKey, VkFramebuffer, FrameBufferKey::Hash> m_frameBuffers;
+
+	std::mutex m_pipelineObjectMutex;
+	std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKey::Hash>    m_renderPasses;
 	std::unordered_map<DescriptorSetLayoutKey, VkDescriptorSetLayout, DescriptorSetLayoutKey::Hash> m_descriptorSetLayouts;
 	std::unordered_map<VkDescriptorSetLayout, VkDescriptorUpdateTemplate> m_defaultSetTemplates;
 

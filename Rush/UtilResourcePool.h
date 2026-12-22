@@ -1,104 +1,89 @@
 #pragma once
 
-#include "Rush.h"
-
-#include "UtilLog.h"
 #include "UtilArray.h"
+#include "UtilLog.h"
+#include "UtilResourceHandle.h"
 
 #include <limits>
-#include <string.h>
+#include <mutex>
 
 namespace Rush
 {
-struct InvalidResourceHandle
-{
-};
-
-struct UntypedResourceHandle
-{
-	typedef u16 IndexType;
-	UntypedResourceHandle(IndexType _index) : m_index(_index) {}
-
-	bool      valid() const { return m_index != 0; }
-	IndexType index() const { return m_index; }
-
-	IndexType m_index;
-};
-
-template <typename T> class ResourceHandle
-{
-public:
-	typedef u16 IndexType;
-
-	ResourceHandle() : m_index(0) {}
-	ResourceHandle(InvalidResourceHandle) : m_index(0) {}
-	explicit ResourceHandle(UntypedResourceHandle h) : m_index(h.index()) {}
-
-	bool      valid() const { return m_index != 0; }
-	IndexType index() const { return m_index; }
-
-	bool operator==(const ResourceHandle<T>& rhs) const { return m_index == rhs.m_index; }
-	bool operator!=(const ResourceHandle<T>& rhs) const { return m_index != rhs.m_index; }
-
-	operator UntypedResourceHandle() const { return UntypedResourceHandle(m_index); }
-
-private:
-	ResourceHandle(IndexType idx) : m_index(idx) {}
-	IndexType m_index;
-};
-
 template <typename T, typename HANDLE_TYPE> class ResourcePool
 {
 public:
 	typedef HANDLE_TYPE HandleType;
+	typedef UntypedResourceHandle::IndexType IndexType;
+
+	RUSH_DISALLOW_COPY_AND_ASSIGN(ResourcePool)
 
 	ResourcePool()
 	{
 		push(T {});
 	}
 
+	~ResourcePool() { reset(); }
+
 	template<typename DeducedT>
 	HANDLE_TYPE push(DeducedT&& val) noexcept
 	{
-		size_t idx;
-		if (empty.empty())
+		std::lock_guard lock(m_mutex);
+
+		u32 idx;
+		if (m_empty.empty())
 		{
-			idx = data.size();
-			data.push_back(std::forward<T>(val));
+			idx = m_size++;
+			if (idx >= std::numeric_limits<IndexType>::max())
+			{
+				RUSH_LOG_FATAL("Resource pool is full");
+			}
+
+			if (idx % ChunkSize == 0)
+			{
+				m_chunks[idx / ChunkSize] = new T[ChunkSize];
+			}
 		}
 		else
 		{
-			idx = empty.back();
-			empty.pop_back();
-			data[idx] = std::forward<T>(val);
+			idx = m_empty.back();
+			m_empty.pop_back();
 		}
-		RUSH_ASSERT(idx < std::numeric_limits<UntypedResourceHandle::IndexType>::max());
-		return HANDLE_TYPE(UntypedResourceHandle((UntypedResourceHandle::IndexType)idx));
+
+		const HANDLE_TYPE result = HANDLE_TYPE(UntypedResourceHandle(IndexType(idx)));
+		(*this)[result] = std::forward<T>(val);
+		return result;
 	}
 
 	void remove(HANDLE_TYPE h)
 	{
 		if (h.valid())
 		{
-			empty.push_back(h.index());
+			std::lock_guard lock(m_mutex);
+			m_empty.push_back(h.index());
 		}
 	}
 
 	void reset()
 	{
-		data.clear();
-		empty.clear();
+		for (T*& chunk : m_chunks)
+		{
+			delete[] chunk;
+			chunk = nullptr;
+		}
+
+		m_size = 0;
+		m_empty.clear();
 	}
 
-	u32 allocatedCount() const
-	{
-		return u32(data.size() - empty.size());
-	}
+	const T& operator[](HANDLE_TYPE h) const { return m_chunks[h.index() / ChunkSize][h.index() % ChunkSize]; }
+	T& operator[](HANDLE_TYPE h) { return m_chunks[h.index() / ChunkSize][h.index() % ChunkSize]; }
 
-	const T& operator[](HANDLE_TYPE h) const { return data[h.index()]; }
-	T& operator[](HANDLE_TYPE h) { return data[h.index()]; }
+private:
+	static constexpr u32 ChunkSize = 64;
 
-	DynamicArray<T>      data;
-	DynamicArray<size_t> empty;
+	T*                      m_chunks[(std::numeric_limits<IndexType>::max() + 1) / ChunkSize] = {};
+	std::mutex              m_mutex;
+	u32                     m_size = 0;
+	DynamicArray<IndexType> m_empty;
 };
 }

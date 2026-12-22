@@ -4,7 +4,9 @@
 #include "RushC.h"
 
 #include "MathTypes.h"
-#include "UtilResourcePool.h"
+#include "UtilLog.h"
+#include "UtilArray.h"
+#include "UtilResourceHandle.h"
 #include "UtilTuple.h"
 
 #include <compare>
@@ -118,34 +120,6 @@ RUSH_GFX_RESOURCE_LIST(RUSH_GFX_RESOURCE_HANDLE)
 #undef RUSH_GFX_RESOURCE_HANDLE
 
 u32 Gfx_GenerateUniqueId();
-
-struct GfxRefCount
-{
-	GfxRefCount() = default;
-	explicit GfxRefCount(u32 refs) : m_refs(refs) {}
-
-	void addReference() { m_refs++; }
-	u32  removeReference()
-	{
-		RUSH_ASSERT(m_refs != 0);
-		return m_refs--;
-	}
-	u32 m_refs = 0;
-};
-
-struct GfxResourceBase : GfxRefCount
-{
-	GfxResourceBase() = default;
-	GfxResourceBase(GfxResourceBase&&) noexcept = default;
-	GfxResourceBase& operator = (GfxResourceBase&&) = default;
-	GfxResourceBase(const GfxResourceBase&) = delete;
-	~GfxResourceBase() = default;
-
-	u32 getId() const { return m_id; }
-
-private:
-	u32 m_id = Gfx_GenerateUniqueId();
-};
 
 template <typename T> class GfxOwn
 {

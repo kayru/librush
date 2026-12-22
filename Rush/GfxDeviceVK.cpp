@@ -1342,9 +1342,9 @@ GfxDevice::~GfxDevice()
 	m_resources.computePipelines.reset();
 	m_resources.shaders.reset();
 	m_resources.buffers.reset();
+	m_resources.descriptorSets.reset();
 	m_resources.textures.reset();
 	m_resources.samplers.reset();
-	m_resources.descriptorSets.reset();
 
 	for (auto& it : m_defaultSetTemplates)
 	{
@@ -1464,6 +1464,8 @@ static VkRenderPass createRenderPassFromConfig(const GfxRenderTargetDesc& rtConf
 		key.colorFormats[i] = rtConfig.colorFormats[i];
 	}
 
+	std::lock_guard lock(g_device->m_pipelineObjectMutex);
+
 	auto existingPass = g_device->m_renderPasses.find(key);
 	if (existingPass != g_device->m_renderPasses.end())
 	{
@@ -1568,6 +1570,8 @@ VkRenderPass GfxDevice::createRenderPass(const GfxPassDesc& desc)
 		key.colorSampleCount = 1;
 	if (key.depthSampleCount == 0)
 		key.depthSampleCount = 1;
+
+	std::lock_guard lock(m_pipelineObjectMutex);
 
 	auto existingPass = m_renderPasses.find(key);
 	if (existingPass != m_renderPasses.end())
@@ -3568,6 +3572,8 @@ VkDescriptorUpdateTemplate GfxDevice::getDefaultSetTemplate(VkDescriptorSetLayou
 		return VK_NULL_HANDLE;
 	}
 
+	std::lock_guard lock(m_pipelineObjectMutex);
+
 	auto existing = m_defaultSetTemplates.find(layout);
 	if (existing != m_defaultSetTemplates.end())
 	{
@@ -5179,6 +5185,8 @@ VkDescriptorSetLayout GfxDevice::createDescriptorSetLayout(
 	key.desc                     = desc;
 	key.resourceStageFlags       = resourceStageFlags;
 	key.useDynamicUniformBuffers = useDynamicUniformBuffers;
+
+	std::lock_guard lock(m_pipelineObjectMutex);
 
 	auto existing = m_descriptorSetLayouts.find(key);
 	if (existing != m_descriptorSetLayouts.end())
@@ -8026,9 +8034,6 @@ GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPi
 		    result.shaderHandles.data() + result.hitGroupOffset));
 	}
 
-	GfxBufferDesc bufferDesc(GfxBufferFlags::RayTracing, sbtBufferSize, 1);
-	result.systemSbt = createBuffer(bufferDesc, result.shaderHandles.data());
-
 	return retainResource(g_device->m_resources.rayTracingPipelines, result);
 }
 
@@ -8289,6 +8294,11 @@ void Gfx_TraceRays(GfxContext* ctx, GfxRayTracingPipelineArg pipelineHandle,
 	const u32 sbtMissStride   = 0; // only single shader is supported
 
 	RayTracingPipelineVK& pipeline = g_device->m_resources.rayTracingPipelines[pipelineHandle];
+	if (!pipeline.systemSbt.info.buffer)
+	{
+		const GfxBufferDesc bufferDesc(GfxBufferFlags::RayTracing, u32(pipeline.shaderHandles.size()), 1);
+		pipeline.systemSbt = createBuffer(bufferDesc, pipeline.shaderHandles.data());
+	}
 	RUSH_ASSERT(pipeline.systemSbt.deviceAddress);
 
 	BufferVK& sbtBuffer = pipeline.systemSbt;

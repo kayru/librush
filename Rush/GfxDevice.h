@@ -345,6 +345,8 @@ bool Gfx_GetFrameTimes(GfxFrameTimes& out);
 void Gfx_BeginScope(GfxContext* ctx, const char* name);
 void Gfx_EndScope(GfxContext* ctx);
 
+// Shaders and pipelines can be created on any thread. Everything else, including the last release of a resource,
+// stays on the thread that created the device.
 GfxOwn<GfxVertexShader>      Gfx_CreateVertexShader(const GfxShaderSource& code);
 GfxOwn<GfxPixelShader>       Gfx_CreatePixelShader(const GfxShaderSource& code);
 GfxOwn<GfxGeometryShader>    Gfx_CreateGeometryShader(const GfxShaderSource& code);

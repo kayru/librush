@@ -255,6 +255,13 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 	m_metalDevice = MTLCreateSystemDefaultDevice();
 	m_commandQueue = [m_metalDevice newCommandQueue];
 
+#if defined(RUSH_PLATFORM_MAC)
+	if (@available(macOS 13.3, *))
+	{
+		m_metalDevice.shouldMaximizeConcurrentCompilation = YES;
+	}
+#endif
+
 	g_metalDevice = m_metalDevice;
 	// iOS simulator is tier 1
 	m_directArgumentBuffers = [m_metalDevice argumentBuffersSupport] == MTLArgumentBuffersTier2;
@@ -1472,13 +1479,16 @@ void ShaderMTL::destroy()
 template <typename T>
 static GfxOwn<T> createShaderResource(const GfxShaderSource& code)
 {
-	ShaderMTL shader = ShaderMTL::create(code);
-	if (!shader.function)
+	@autoreleasepool
 	{
-		shader.destroy();
-		return GfxOwn<T>();
+		ShaderMTL shader = ShaderMTL::create(code);
+		if (!shader.function)
+		{
+			shader.destroy();
+			return GfxOwn<T>();
+		}
+		return GfxDevice::makeOwn(retainResourceT<T>(g_device->m_resources.shaders, shader));
 	}
-	return GfxDevice::makeOwn(retainResourceT<T>(g_device->m_resources.shaders, shader));
 }
 
 // Compute shader
@@ -1579,221 +1589,230 @@ static void initBindingOffsets(const GfxShaderBindingDesc& bindings, u32& consta
 
 GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc)
 {
-	RUSH_ASSERT(desc.vs.valid() || desc.ms.valid());
-
-	RenderPipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.desc = desc;
-
-	result.vs.retain(desc.vs);
-	result.ps.retain(desc.ps);
-
-	initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
-		result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
-		result.descriptorSetCount, result.defaultDescriptorSet);
-
-	// Build MTLRenderPipelineDescriptor
-	MTLRenderPipelineDescriptor* pipelineDescriptor = [MTLRenderPipelineDescriptor new];
-
-	MTLVertexDescriptor* vertexDescriptor = createMTLVertexDescriptor(desc.vertexFormat);
-	if (vertexDescriptor)
+	@autoreleasepool
 	{
-		pipelineDescriptor.vertexDescriptor = vertexDescriptor;
-		[vertexDescriptor release];
-	}
+		RUSH_ASSERT(desc.vs.valid() || desc.ms.valid());
 
-	if (desc.vs.valid())
-	{
-		const auto& vertexShader = g_device->m_resources.shaders[desc.vs];
-		pipelineDescriptor.vertexFunction = vertexShader.function;
-	}
+		RenderPipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.desc = desc;
 
-	if (desc.ps.valid())
-	{
-		const auto& pixelShader = g_device->m_resources.shaders[desc.ps];
-		pipelineDescriptor.fragmentFunction = pixelShader.function;
-	}
+		result.vs.retain(desc.vs);
+		result.ps.retain(desc.ps);
 
-	pipelineDescriptor.inputPrimitiveTopology = convertPrimitiveTopology(desc.primitive);
+		// Build MTLRenderPipelineDescriptor
+		MTLRenderPipelineDescriptor* pipelineDescriptor = [MTLRenderPipelineDescriptor new];
 
-	if (desc.renderTarget.depthFormat != GfxFormat_Unknown)
-	{
-		pipelineDescriptor.depthAttachmentPixelFormat = convertPixelFormat(desc.renderTarget.depthFormat);
-	}
-	else
-	{
-		pipelineDescriptor.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
-	}
-
-	const u32 rasterSamples = desc.renderTarget.sampleCount > 0 ? desc.renderTarget.sampleCount : 1;
-#if defined(RUSH_PLATFORM_IOS) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000)
-	pipelineDescriptor.rasterSampleCount = rasterSamples;
-#else
-	pipelineDescriptor.sampleCount = rasterSamples;
-#endif
-
-	const u32 colorTargetCount = desc.renderTarget.getColorTargetCount();
-	for (u32 i = 0; i < colorTargetCount; ++i)
-	{
-		const auto& blendState = desc.blend[i];
-		pipelineDescriptor.colorAttachments[i].pixelFormat = convertPixelFormat(desc.renderTarget.colorFormats[i]);
-		pipelineDescriptor.colorAttachments[i].blendingEnabled = blendState.enable;
-		pipelineDescriptor.colorAttachments[i].rgbBlendOperation = convertBlendOp(blendState.op);
-		pipelineDescriptor.colorAttachments[i].sourceRGBBlendFactor = convertBlendParam(blendState.src);
-		pipelineDescriptor.colorAttachments[i].destinationRGBBlendFactor = convertBlendParam(blendState.dst);
-		if (blendState.alphaSeparate)
+		MTLVertexDescriptor* vertexDescriptor = createMTLVertexDescriptor(desc.vertexFormat);
+		if (vertexDescriptor)
 		{
-			pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.alphaOp);
-			pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.alphaSrc);
-			pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.alphaDst);
+			pipelineDescriptor.vertexDescriptor = vertexDescriptor;
+			[vertexDescriptor release];
+		}
+
+		if (desc.vs.valid())
+		{
+			const auto& vertexShader = g_device->m_resources.shaders[desc.vs];
+			pipelineDescriptor.vertexFunction = vertexShader.function;
+		}
+
+		if (desc.ps.valid())
+		{
+			const auto& pixelShader = g_device->m_resources.shaders[desc.ps];
+			pipelineDescriptor.fragmentFunction = pixelShader.function;
+		}
+
+		pipelineDescriptor.inputPrimitiveTopology = convertPrimitiveTopology(desc.primitive);
+
+		if (desc.renderTarget.depthFormat != GfxFormat_Unknown)
+		{
+			pipelineDescriptor.depthAttachmentPixelFormat = convertPixelFormat(desc.renderTarget.depthFormat);
 		}
 		else
 		{
-			pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.op);
-			pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.src);
-			pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.dst);
+			pipelineDescriptor.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
 		}
+
+		const u32 rasterSamples = desc.renderTarget.sampleCount > 0 ? desc.renderTarget.sampleCount : 1;
+#if defined(RUSH_PLATFORM_IOS) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000)
+		pipelineDescriptor.rasterSampleCount = rasterSamples;
+#else
+		pipelineDescriptor.sampleCount = rasterSamples;
+#endif
+
+		const u32 colorTargetCount = desc.renderTarget.getColorTargetCount();
+		for (u32 i = 0; i < colorTargetCount; ++i)
+		{
+			const auto& blendState = desc.blend[i];
+			pipelineDescriptor.colorAttachments[i].pixelFormat = convertPixelFormat(desc.renderTarget.colorFormats[i]);
+			pipelineDescriptor.colorAttachments[i].blendingEnabled = blendState.enable;
+			pipelineDescriptor.colorAttachments[i].rgbBlendOperation = convertBlendOp(blendState.op);
+			pipelineDescriptor.colorAttachments[i].sourceRGBBlendFactor = convertBlendParam(blendState.src);
+			pipelineDescriptor.colorAttachments[i].destinationRGBBlendFactor = convertBlendParam(blendState.dst);
+			if (blendState.alphaSeparate)
+			{
+				pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.alphaOp);
+				pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.alphaSrc);
+				pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.alphaDst);
+			}
+			else
+			{
+				pipelineDescriptor.colorAttachments[i].alphaBlendOperation = convertBlendOp(blendState.op);
+				pipelineDescriptor.colorAttachments[i].sourceAlphaBlendFactor = convertBlendParam(blendState.src);
+				pipelineDescriptor.colorAttachments[i].destinationAlphaBlendFactor = convertBlendParam(blendState.dst);
+			}
+		}
+
+		NSError* error = nullptr;
+		result.renderPipeline = [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
+		[pipelineDescriptor release];
+		if (!result.renderPipeline)
+		{
+			Log::error("Failed to create render pipeline state: %s",
+				error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
+			return {};
+		}
+
+		// Create depth-stencil state
+		MTLDepthStencilDescriptor* dsDescriptor = [MTLDepthStencilDescriptor new];
+		dsDescriptor.depthCompareFunction = desc.depthStencil.enable ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
+		dsDescriptor.depthWriteEnabled = desc.depthStencil.enable ? desc.depthStencil.writeEnable : false;
+		result.depthStencilState = [g_metalDevice newDepthStencilStateWithDescriptor:dsDescriptor];
+		[dsDescriptor release];
+
+		initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
+			result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
+			result.descriptorSetCount, result.defaultDescriptorSet);
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.renderPipelines, result));
 	}
-
-	NSError* error = nullptr;
-	result.renderPipeline = [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
-	[pipelineDescriptor release];
-	if (!result.renderPipeline)
-	{
-		Log::error("Failed to create render pipeline state: %s",
-			error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
-		return {};
-	}
-
-	// Create depth-stencil state
-	MTLDepthStencilDescriptor* dsDescriptor = [MTLDepthStencilDescriptor new];
-	dsDescriptor.depthCompareFunction = desc.depthStencil.enable ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
-	dsDescriptor.depthWriteEnabled = desc.depthStencil.enable ? desc.depthStencil.writeEnable : false;
-	result.depthStencilState = [g_metalDevice newDepthStencilStateWithDescriptor:dsDescriptor];
-	[dsDescriptor release];
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.renderPipelines, result));
 }
 
 GfxOwn<GfxComputePipeline> Gfx_CreateComputePipeline(const GfxComputePipelineDesc& desc)
 {
-	RUSH_ASSERT(desc.cs.valid());
-
-	ComputePipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.desc = desc;
-
-	id<MTLFunction> computeShader = g_device->m_resources.shaders[desc.cs].function;
-	NSError* error = nullptr;
-	result.computePipeline = [g_metalDevice newComputePipelineStateWithFunction:computeShader error:&error];
-	if (!result.computePipeline)
+	@autoreleasepool
 	{
-		Log::error("Failed to create compute pipeline state: %s",
-			error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
-		return {};
+		RUSH_ASSERT(desc.cs.valid());
+
+		ComputePipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.desc = desc;
+
+		id<MTLFunction> computeShader = g_device->m_resources.shaders[desc.cs].function;
+		NSError* error = nullptr;
+		result.computePipeline = [g_metalDevice newComputePipelineStateWithFunction:computeShader error:&error];
+		if (!result.computePipeline)
+		{
+			Log::error("Failed to create compute pipeline state: %s",
+				error ? [error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding] : "unknown error");
+			return {};
+		}
+
+		result.workGroupSize = desc.workGroupSize;
+
+		initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
+			result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
+			result.descriptorSetCount, result.defaultDescriptorSet);
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.computePipelines, result));
 	}
-
-	result.workGroupSize = desc.workGroupSize;
-
-	initBindingOffsets(desc.bindings, result.constantBufferOffset, result.samplerOffset,
-		result.sampledImageOffset, result.storageImageOffset, result.storageBufferOffset,
-		result.descriptorSetCount, result.defaultDescriptorSet);
-
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.computePipelines, result));
 }
 
 GfxOwn<GfxRayTracingPipeline> Gfx_CreateRayTracingPipeline(const GfxRayTracingPipelineDesc& desc)
 {
-	if (desc.rayGen.empty())
+	@autoreleasepool
 	{
-		Log::error("Ray generation shader must be provided");
-		return InvalidResourceHandle();
-	}
-
-	RayTracingPipelineMTL result;
-	result.uniqueId = g_device->generateId();
-	result.bindings = desc.bindings;
-	result.maxRecursionDepth = desc.maxRecursionDepth;
-
-	result.rayGen = ShaderMTL::create(desc.rayGen);
-	if (!result.rayGen.function)
-	{
-		result.rayGen.destroy();
-		return InvalidResourceHandle();
-	}
-
-	if (!desc.miss.empty())
-	{
-		result.miss = ShaderMTL::create(desc.miss);
-	}
-
-	if (!desc.closestHit.empty())
-	{
-		result.closestHit = ShaderMTL::create(desc.closestHit);
-	}
-
-	if (!desc.anyHit.empty())
-	{
-		result.anyHit = ShaderMTL::create(desc.anyHit);
-	}
-
-	MTLComputePipelineDescriptor* pipelineDesc = [MTLComputePipelineDescriptor new];
-	pipelineDesc.computeFunction = result.rayGen.function;
-	if ([pipelineDesc respondsToSelector:@selector(setMaxCallStackDepth:)])
-	{
-		pipelineDesc.maxCallStackDepth = desc.maxRecursionDepth;
-	}
-
-	NSMutableArray<id<MTLFunction>>* linkedFunctions = [NSMutableArray new];
-	if (result.miss.function)
-	{
-		[linkedFunctions addObject:result.miss.function];
-	}
-	if (result.closestHit.function)
-	{
-		[linkedFunctions addObject:result.closestHit.function];
-	}
-	if (result.anyHit.function)
-	{
-		[linkedFunctions addObject:result.anyHit.function];
-	}
-
-	if ([linkedFunctions count] > 0)
-	{
-		MTLLinkedFunctions* linked = [MTLLinkedFunctions linkedFunctions];
-		linked.functions = linkedFunctions;
-		pipelineDesc.linkedFunctions = linked;
-	}
-	[linkedFunctions release];
-
-	NSError* error = nullptr;
-	result.rayGenPipeline = [g_metalDevice newComputePipelineStateWithDescriptor:pipelineDesc
-		options:MTLPipelineOptionNone
-		reflection:nil
-		error:&error];
-	[pipelineDesc release];
-
-	if (error)
-	{
-		Log::error("Failed to create ray tracing pipeline state: %s",
-			[error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding]);
-		result.destroy();
-		return InvalidResourceHandle();
-	}
-
-	const auto& dsetDesc = desc.bindings.descriptorSets[0];
-	for (u32 i = 0; i < GfxShaderBindingDesc::MaxDescriptorSets; ++i)
-	{
-		if (!desc.bindings.descriptorSets[i].isEmpty())
+		if (desc.rayGen.empty())
 		{
-			result.descriptorSetCount = i + 1;
+			Log::error("Ray generation shader must be provided");
+			return InvalidResourceHandle();
 		}
-	}
-	validateDefaultSetCapacity(dsetDesc);
-	result.defaultDescriptorSet = createDescriptorSet(dsetDesc);
-	result.defaultDescriptorSet.argBufferFromUploadRing = true;
 
-	return GfxDevice::makeOwn(retainResource(g_device->m_resources.rayTracingPipelines, result));
+		RayTracingPipelineMTL result;
+		result.uniqueId = g_device->generateId();
+		result.bindings = desc.bindings;
+		result.maxRecursionDepth = desc.maxRecursionDepth;
+
+		result.rayGen = ShaderMTL::create(desc.rayGen);
+		if (!result.rayGen.function)
+		{
+			result.rayGen.destroy();
+			return InvalidResourceHandle();
+		}
+
+		if (!desc.miss.empty())
+		{
+			result.miss = ShaderMTL::create(desc.miss);
+		}
+
+		if (!desc.closestHit.empty())
+		{
+			result.closestHit = ShaderMTL::create(desc.closestHit);
+		}
+
+		if (!desc.anyHit.empty())
+		{
+			result.anyHit = ShaderMTL::create(desc.anyHit);
+		}
+
+		MTLComputePipelineDescriptor* pipelineDesc = [MTLComputePipelineDescriptor new];
+		pipelineDesc.computeFunction = result.rayGen.function;
+		if ([pipelineDesc respondsToSelector:@selector(setMaxCallStackDepth:)])
+		{
+			pipelineDesc.maxCallStackDepth = desc.maxRecursionDepth;
+		}
+
+		NSMutableArray<id<MTLFunction>>* linkedFunctions = [NSMutableArray new];
+		if (result.miss.function)
+		{
+			[linkedFunctions addObject:result.miss.function];
+		}
+		if (result.closestHit.function)
+		{
+			[linkedFunctions addObject:result.closestHit.function];
+		}
+		if (result.anyHit.function)
+		{
+			[linkedFunctions addObject:result.anyHit.function];
+		}
+
+		if ([linkedFunctions count] > 0)
+		{
+			MTLLinkedFunctions* linked = [MTLLinkedFunctions linkedFunctions];
+			linked.functions = linkedFunctions;
+			pipelineDesc.linkedFunctions = linked;
+		}
+		[linkedFunctions release];
+
+		NSError* error = nullptr;
+		result.rayGenPipeline = [g_metalDevice newComputePipelineStateWithDescriptor:pipelineDesc
+			options:MTLPipelineOptionNone
+			reflection:nil
+			error:&error];
+		[pipelineDesc release];
+
+		if (error)
+		{
+			Log::error("Failed to create ray tracing pipeline state: %s",
+				[error.localizedDescription cStringUsingEncoding:NSASCIIStringEncoding]);
+			result.destroy();
+			return InvalidResourceHandle();
+		}
+
+		const auto& dsetDesc = desc.bindings.descriptorSets[0];
+		for (u32 i = 0; i < GfxShaderBindingDesc::MaxDescriptorSets; ++i)
+		{
+			if (!desc.bindings.descriptorSets[i].isEmpty())
+			{
+				result.descriptorSetCount = i + 1;
+			}
+		}
+		validateDefaultSetCapacity(dsetDesc);
+		result.defaultDescriptorSet = createDescriptorSet(dsetDesc);
+		result.defaultDescriptorSet.argBufferFromUploadRing = true;
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.rayTracingPipelines, result));
+	}
 }
 
 const u8* Gfx_GetRayTracingShaderHandle(GfxRayTracingPipelineArg, GfxRayTracingShaderType, u32)

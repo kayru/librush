@@ -67,6 +67,7 @@ add_library(Rush STATIC
 	Rush/GfxEmbeddedShadersMSL.cpp
 	Rush/GfxPrimitiveBatch.cpp
 	Rush/GfxPrimitiveBatch.h
+	Rush/GfxResource.h
 	Rush/GfxTiming.cpp
 	Rush/GfxTiming.h
 	Rush/MathCommon.h
@@ -94,6 +95,7 @@ add_library(Rush STATIC
 	Rush/UtilRandom.h
 	Rush/UtilRangeAllocator.cpp
 	Rush/UtilRangeAllocator.h
+	Rush/UtilResourceHandle.h
 	Rush/UtilResourcePool.h
 	Rush/UtilString.h
 	Rush/UtilThreadPool.cpp

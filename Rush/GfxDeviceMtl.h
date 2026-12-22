@@ -4,6 +4,7 @@
 
 #if RUSH_RENDER_API == RUSH_RENDER_API_MTL
 
+#include "GfxResource.h"
 #include "GfxTiming.h"
 #include "UtilResourcePool.h"
 #include "Window.h"
@@ -345,7 +346,7 @@ public:
 	GfxDisplayTiming m_displayTiming;
 	void updateDisplayTiming();
 
-	u32 m_uniqueResourceCounter = 1;
+	std::atomic<u32> m_uniqueResourceCounter = 1;
 	u64 m_encoderSerialCounter = 0;
 	bool m_directArgumentBuffers = false; // tier 2
 
