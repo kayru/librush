@@ -91,6 +91,8 @@ FileOut::~FileOut()
 	{
 		close();
 	}
+
+	delete[] m_buffer;
 }
 
 void FileOut::flush()
