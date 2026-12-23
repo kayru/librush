@@ -15,21 +15,17 @@
 
 static void waitForSharedEvent(id<MTLSharedEvent> event, uint64_t targetValue)
 {
-	if (event.signaledValue >= targetValue)
+	const uint64_t stallMs = 10000;
+	bool logged = false;
+	while (![event waitUntilSignaledValue:targetValue timeoutMS:stallMs])
 	{
-		return;
+		if (!logged)
+		{
+			Log::warning("GPU wait stalled for %llu ms: progress %llu of %llu", (unsigned long long)stallMs,
+				(unsigned long long)event.signaledValue, (unsigned long long)targetValue);
+			logged = true;
+		}
 	}
-
-	dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-	MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] init];
-	[event notifyListener:listener
-		atValue:targetValue
-		block:^(id<MTLSharedEvent> e, uint64_t v) {
-			dispatch_semaphore_signal(sema);
-		}];
-	dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
-	dispatch_release(sema);
-	[listener release];
 }
 
 namespace Rush

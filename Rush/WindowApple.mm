@@ -850,6 +850,11 @@ bool WindowMac::processEvent(NSEvent* event)
 			}
 			processInput(WindowEvent::KeyDown(key));
 
+			if ([event modifierFlags] & NSEventModifierFlagCommand)
+			{
+				return true;
+			}
+
 			// One event can carry several characters (a dead key followed by one it does not combine with),
 			// and characters outside the BMP come as surrogate pairs
 			NSString* chars = [event characters];
