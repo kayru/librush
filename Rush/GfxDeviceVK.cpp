@@ -1854,7 +1854,7 @@ void GfxDevice::createSwapChain()
 
 	// Back buffer passes need these even while no swap chain exists
 	m_caps.backBufferDesc.colorFormats[0] = swapChainFormat;
-	m_caps.backBufferDesc.depthFormat     = GfxFormat_D32_Float_S8_Uint;
+	m_caps.backBufferDesc.depthFormat     = m_cfg.backBufferDepth ? GfxFormat_D32_Float_S8_Uint : GfxFormat_Unknown;
 
 	VkExtent2D extent = surfCaps.currentExtent;
 	if (extent.width == 0xFFFFFFFF)
@@ -1989,11 +1989,13 @@ void GfxDevice::createSwapChain()
 	swapChainCreateInfo.clipped               = true;
 	swapChainCreateInfo.compositeAlpha        = compositeAlpha;
 
-	GfxTextureDesc depthBufferDesc = GfxTextureDesc::make2D(
-	    m_swapChainExtent.width, m_swapChainExtent.height, GfxFormat_D32_Float_S8_Uint, GfxUsageFlags::DepthStencil);
-
 	m_depthBufferTexture.reset();
-	m_depthBufferTexture = retainResource(m_resources.textures, TextureVK::create(depthBufferDesc, nullptr, 0, nullptr));
+	if (m_cfg.backBufferDepth)
+	{
+		const GfxTextureDesc depthBufferDesc = GfxTextureDesc::make2D(m_swapChainExtent.width, m_swapChainExtent.height,
+		    m_caps.backBufferDesc.depthFormat, GfxUsageFlags::DepthStencil);
+		m_depthBufferTexture = retainResource(m_resources.textures, TextureVK::create(depthBufferDesc, nullptr, 0, nullptr));
+	}
 
 	auto oldSwapChain = m_swapChain;
 
@@ -2152,10 +2154,10 @@ GfxTexture GfxDevice::backBufferTexture()
 		m_offscreenBackBuffer = retainResource(m_resources.textures,
 		    TextureVK::create(GfxTextureDesc::make2D(width, height, format, GfxUsageFlags::RenderTarget | GfxUsageFlags::TransferSrc), nullptr, 0, nullptr));
 	}
-	if (!m_depthBufferTexture.valid())
+	if (m_cfg.backBufferDepth && !m_depthBufferTexture.valid())
 	{
 		m_depthBufferTexture = retainResource(m_resources.textures,
-		    TextureVK::create(GfxTextureDesc::make2D(width, height, GfxFormat_D32_Float_S8_Uint, GfxUsageFlags::DepthStencil),
+		    TextureVK::create(GfxTextureDesc::make2D(width, height, m_caps.backBufferDesc.depthFormat, GfxUsageFlags::DepthStencil),
 		        nullptr, 0, nullptr));
 	}
 	return m_offscreenBackBuffer.get();

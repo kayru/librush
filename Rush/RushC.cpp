@@ -28,6 +28,7 @@ rush_app_config convert(const AppConfig* cfg)
 	result.warp             = cfg->warp;
 	result.minimize_latency = cfg->minimizeLatency;
 	result.headless         = cfg->headless;
+	result.back_buffer_depth = cfg->backBufferDepth;
 	result.timing_level     = u32(cfg->timingLevel);
 	result.argc             = cfg->argc;
 	result.argv             = cfg->argv;
@@ -49,6 +50,7 @@ AppConfig convert(const rush_app_config* cfg)
 	result.warp            = cfg->warp;
 	result.minimizeLatency = cfg->minimize_latency;
 	result.headless        = cfg->headless;
+	result.backBufferDepth = cfg->back_buffer_depth;
 	RUSH_ASSERT_MSG(cfg->timing_level <= u32(GfxTimingLevel::Isolated), "Invalid timing level");
 	result.timingLevel     = cfg->timing_level <= u32(GfxTimingLevel::Isolated) ? GfxTimingLevel(cfg->timing_level) : GfxTimingLevel::Frame;
 	result.argc            = cfg->argc;

@@ -38,6 +38,7 @@ typedef struct rush_app_config {
 	bool warp;
 	bool minimize_latency;
 	bool headless;
+	bool back_buffer_depth;
 	uint32_t timing_level; // rush_gfx_timing_level
 	int    argc;
 	char** argv;

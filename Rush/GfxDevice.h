@@ -153,6 +153,7 @@ struct GfxConfig
 		warp             = cfg.warp;
 		minimizeLatency  = cfg.minimizeLatency;
 		headless         = cfg.headless;
+		backBufferDepth  = cfg.backBufferDepth;
 		timingLevel      = cfg.timingLevel;
 		poisonResources  = cfg.gpuPoison;
 	}
@@ -165,6 +166,7 @@ struct GfxConfig
 	bool warp             = false;
 	bool minimizeLatency  = false;
 	bool headless         = false;
+	bool backBufferDepth  = true;
 
 	bool poisonResources  = false;
 

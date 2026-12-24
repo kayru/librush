@@ -274,9 +274,11 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 
 	m_progressEvent = [m_metalDevice newSharedEvent];
 
-	// default resources
-
-	createDefaultDepthBuffer(cfg.backBufferWidth, cfg.backBufferHeight);
+	if (cfg.backBufferDepth && !m_headless)
+	{
+		m_caps.backBufferDesc.depthFormat = GfxFormat_D32_Float;
+		createDefaultDepthBuffer(cfg.backBufferWidth, cfg.backBufferHeight);
+	}
 
 	// init caps
 
@@ -356,7 +358,6 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 	if (!m_headless)
 	{
 		m_caps.hdrOutputSupported = static_cast<WindowApple*>(m_window)->displayHeadroomPotential() > 1.0f;
-		m_caps.backBufferDesc.depthFormat = GfxFormat_D32_Float;
 		applyOutputMode();
 #if !TARGET_OS_SIMULATOR
 		m_caps.presentTimingStage = GfxPresentStage::FirstPixelOut;
@@ -503,7 +504,7 @@ void GfxDevice::createDefaultDepthBuffer(u32 width, u32 height)
 	defaultDepthBufferDesc.height = height;
 	defaultDepthBufferDesc.depth = 1;
 	defaultDepthBufferDesc.mips = 1;
-	defaultDepthBufferDesc.format = GfxFormat_D32_Float;
+	defaultDepthBufferDesc.format = m_caps.backBufferDesc.depthFormat;
 	defaultDepthBufferDesc.usage = GfxUsageFlags::DepthStencil;
 	m_defaultDepthBuffer.retain(Gfx_CreateTexture(defaultDepthBufferDesc));
 }
@@ -1671,8 +1672,9 @@ GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& 
 
 		// Create depth-stencil state
 		MTLDepthStencilDescriptor* dsDescriptor = [MTLDepthStencilDescriptor new];
-		dsDescriptor.depthCompareFunction = desc.depthStencil.enable ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
-		dsDescriptor.depthWriteEnabled = desc.depthStencil.enable ? desc.depthStencil.writeEnable : false;
+		const bool depthEnabled = desc.depthStencil.enable && desc.renderTarget.depthFormat != GfxFormat_Unknown;
+		dsDescriptor.depthCompareFunction = depthEnabled ? convertCompareFunc(desc.depthStencil.compareFunc) : MTLCompareFunctionAlways;
+		dsDescriptor.depthWriteEnabled = depthEnabled && desc.depthStencil.writeEnable;
 		result.depthStencilState = [g_metalDevice newDepthStencilStateWithDescriptor:dsDescriptor];
 		[dsDescriptor release];
 
@@ -3590,7 +3592,7 @@ void Gfx_BeginPass(GfxContext* rc, const GfxPassDesc& desc)
 	RUSH_ASSERT_MSG(!useBackBuffer || hasBackBuffer,
 	    "No back buffer (headless mode, or no drawable available). Bind explicit render targets.");
 
-	if (hasBackBuffer)
+	if (hasBackBuffer && g_device->m_defaultDepthBuffer.get().valid())
 	{
 		// default depth buffer follows the drawable size
 		const u32 width  = u32([g_device->m_backBufferTexture width]);

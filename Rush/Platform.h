@@ -42,6 +42,7 @@ struct AppConfig
 	bool minimizeLatency = false;
 	bool headless        = false;
 	bool gpuPoison       = false;
+	bool backBufferDepth = true;
 	bool background      = false; // unattended: the window must not take focus or come to the front
 
 	WindowCloseBehavior closeBehavior = {}; // WindowCloseBehavior::Close
