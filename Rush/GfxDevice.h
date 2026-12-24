@@ -68,6 +68,7 @@ struct GfxQueueTime
 	u64 busyNs  = 0; // union of command buffer intervals on this queue, excluding time counted by earlier frames
 
 	ArrayView<const GfxCpuInterval> busyIntervals; // that union: sorted, disjoint; valid like GfxFrameTimes::scopes
+	ArrayView<const GfxCpuInterval> commandBuffers; // each command buffer whole, in begin order; may overlap on Metal
 };
 
 struct GfxFrameTimes

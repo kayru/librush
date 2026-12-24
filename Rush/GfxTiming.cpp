@@ -38,6 +38,10 @@ void GfxTimingFrame::reset()
 	{
 		it.clear();
 	}
+	for (DynamicArray<GfxCpuInterval>& it : commandBufferTimes)
+	{
+		it.clear();
+	}
 	output.clear();
 	for (GfxQueueTime& it : queueTimes)
 	{
@@ -188,10 +192,20 @@ const char* GfxTimingCollector::innermostScopeName(GfxContextType queue) const
 }
 
 static GfxQueueTime computeQueueTime(DynamicArray<GfxTimingInterval>& intervals, DynamicArray<GfxCpuInterval>& outBusy,
-    u64& queueEndNs)
+    DynamicArray<GfxCpuInterval>& outCommandBuffers, u64& queueEndNs)
 {
 	GfxQueueTime result;
 	outBusy.clear();
+	outCommandBuffers.clear();
+
+	std::sort(intervals.begin(), intervals.end(),
+	    [](const GfxTimingInterval& a, const GfxTimingInterval& b) { return a.beginNs < b.beginNs; });
+
+	for (const GfxTimingInterval& it : intervals)
+	{
+		outCommandBuffers.push_back({it.beginNs, it.endNs});
+	}
+	result.commandBuffers = ArrayView<const GfxCpuInterval>(outCommandBuffers.data(), outCommandBuffers.size());
 
 	// A frame ending before the previous one is a clock discontinuity, not overlap, so it is not clipped
 	u64 frameEndNs = 0;
@@ -216,9 +230,6 @@ static GfxQueueTime computeQueueTime(DynamicArray<GfxTimingInterval>& intervals,
 	{
 		return result;
 	}
-
-	std::sort(intervals.begin(), intervals.end(),
-	    [](const GfxTimingInterval& a, const GfxTimingInterval& b) { return a.beginNs < b.beginNs; });
 
 	result.beginNs = intervals[0].beginNs;
 	u64 runBegin   = intervals[0].beginNs;
@@ -250,7 +261,8 @@ void GfxTimingCollector::buildOutput(GfxTimingFrame& frame)
 {
 	for (u32 i = 0; i < u32(GfxContextType::count); ++i)
 	{
-		frame.queueTimes[i] = computeQueueTime(frame.intervals[i], frame.busyIntervals[i], m_queueEndNs[i]);
+		frame.queueTimes[i] = computeQueueTime(
+		    frame.intervals[i], frame.busyIntervals[i], frame.commandBufferTimes[i], m_queueEndNs[i]);
 	}
 
 	// Chained completion points per queue: missing ones take the previous value, decreasing ones are invalid
