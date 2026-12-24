@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rush.h"
+#include "UtilArray.h"
 #include "UtilString.h"
 
 namespace Rush
@@ -51,6 +52,8 @@ struct AppConfig
 
 	int    argc = 0;
 	char** argv = nullptr;
+
+	ArrayView<const char* const> vulkanExtensions;
 
 	const GfxConfig* gfxConfig = nullptr;
 

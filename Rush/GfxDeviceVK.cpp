@@ -497,6 +497,14 @@ static bool enableLayer(DynamicArray<const char*>& layers, const DynamicArray<Vk
 static bool enableExtension(DynamicArray<const char*>& extensions,
     const DynamicArray<VkExtensionProperties>& availableExtensions, const char* name, bool required = false)
 {
+	for (const char* it : extensions)
+	{
+		if (!strcmp(it, name))
+		{
+			return true;
+		}
+	}
+
 	if (isExtensionSupported(availableExtensions, name))
 	{
 		extensions.push_back(name);
@@ -619,6 +627,11 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 	    && enableExtension(enabledInstanceExtensions, enumeratedInstanceExtensions, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, false);
 	m_surfaceCapabilities2 = useSwapChain
 	    && enableExtension(enabledInstanceExtensions, enumeratedInstanceExtensions, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, false);
+
+	for (const char* name : cfg.vulkanExtensions)
+	{
+		enableExtension(enabledInstanceExtensions, enumeratedInstanceExtensions, name);
+	}
 
 	VkApplicationInfo appInfo = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
 	appInfo.pApplicationName  = "Rush";
@@ -909,6 +922,14 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 	}
 
 	bool debugMerkersAvailable = enableDeviceExtension(VK_EXT_DEBUG_MARKER_EXTENSION_NAME, false);
+
+	for (const char* name : cfg.vulkanExtensions)
+	{
+		if (!isExtensionSupported(enumeratedInstanceExtensions, name))
+		{
+			enableDeviceExtension(name, true);
+		}
+	}
 
 	// Explicitly turn off certain features
 	m_physicalDeviceFeatures2.features.robustBufferAccess = VK_FALSE;

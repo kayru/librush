@@ -156,6 +156,7 @@ struct GfxConfig
 		backBufferDepth  = cfg.backBufferDepth;
 		timingLevel      = cfg.timingLevel;
 		poisonResources  = cfg.gpuPoison;
+		vulkanExtensions = cfg.vulkanExtensions;
 	}
 
 	u32  backBufferWidth  = 640;
@@ -172,6 +173,8 @@ struct GfxConfig
 
 	GfxTimingLevel timingLevel = GfxTimingLevel::Frame;
 	GfxOutputMode  outputMode  = GfxOutputMode::SDR;
+
+	ArrayView<const char* const> vulkanExtensions;
 };
 
 struct GfxCapability
