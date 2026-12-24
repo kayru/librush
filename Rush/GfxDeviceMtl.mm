@@ -292,6 +292,7 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 	m_caps.constantBufferAlignment = 256;
 	m_caps.pushConstants = true;
 	m_caps.scalarBlockLayout = true;
+	m_caps.dualSourceBlend = true;
 	m_caps.instancing = true;
 	m_caps.drawIndirect = true;
 	m_caps.dispatchIndirect = true;
@@ -3033,6 +3034,14 @@ static MTLBlendFactor convertBlendParam(GfxBlendParam blendParam)
 		return MTLBlendFactorDestinationColor;
 	case GfxBlendParam::InvDestColor:
 		return MTLBlendFactorOneMinusDestinationColor;
+	case GfxBlendParam::Src1Color:
+		return MTLBlendFactorSource1Color;
+	case GfxBlendParam::InvSrc1Color:
+		return MTLBlendFactorOneMinusSource1Color;
+	case GfxBlendParam::Src1Alpha:
+		return MTLBlendFactorSource1Alpha;
+	case GfxBlendParam::InvSrc1Alpha:
+		return MTLBlendFactorOneMinusSource1Alpha;
 	}
 }
 

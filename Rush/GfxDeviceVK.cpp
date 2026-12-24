@@ -304,6 +304,10 @@ static VkBlendFactor convertBlendParam(GfxBlendParam blendParam)
 	case GfxBlendParam::InvDestAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
 	case GfxBlendParam::DestColor: return VK_BLEND_FACTOR_DST_COLOR;
 	case GfxBlendParam::InvDestColor: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+	case GfxBlendParam::Src1Color: return VK_BLEND_FACTOR_SRC1_COLOR;
+	case GfxBlendParam::InvSrc1Color: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+	case GfxBlendParam::Src1Alpha: return VK_BLEND_FACTOR_SRC1_ALPHA;
+	case GfxBlendParam::InvSrc1Alpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 	}
 }
 
@@ -1220,6 +1224,7 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 		!!m_physicalDeviceDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount &&
 		!!m_physicalDeviceDescriptorIndexingFeatures.shaderSampledImageArrayNonUniformIndexing;
 	m_caps.scalarBlockLayout = !!m_scalarBlockLayoutFeatures.scalarBlockLayout;
+	m_caps.dualSourceBlend   = !!m_physicalDeviceFeatures2.features.dualSrcBlend;
 
 	const u32 requiredSubgroupOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
 	                                       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |

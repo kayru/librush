@@ -196,6 +196,7 @@ struct GfxCapability
 	bool        pushConstants        = false;
 	bool        descriptorIndexing   = false;
 	bool        scalarBlockLayout    = false;
+	bool        dualSourceBlend      = false;
 
 	bool explicitVertexParameterAMD  = false;
 
