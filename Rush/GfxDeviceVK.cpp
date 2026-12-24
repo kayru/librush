@@ -6225,9 +6225,6 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 		    res.image, res.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &subresourceRange);
 		uploadContext->flushBarriers();
 
-		const size_t bitsPerPixel   = getBitsPerPixel(desc.format);
-		const size_t bitsPerElement = (isGfxFormatBlockCompressed(desc.format) ? 16 * bitsPerPixel : bitsPerPixel);
-
 		size_t stagingBufferSize = 0;
 
 		for (u32 i = 0; i < count; ++i)
@@ -6238,10 +6235,7 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			const u32 mipDepth  = data[i].depth ? data[i].depth
 				: desc.type == TextureType::Tex3D ? max<u32>(1, (desc.depth >> mipLevel)) : 1;
 
-			const size_t alignedLevelSize =
-			    alignCeiling((u64(mipWidth * mipHeight * mipDepth) * bitsPerPixel), bitsPerElement) / 8;
-
-			stagingBufferSize += alignedLevelSize;
+			stagingBufferSize += size_t(regionBytes(desc.format, {mipWidth, mipHeight, mipDepth}));
 		}
 
 		MemoryBlockVK stagingBlock = g_device->m_transientHostAllocator.alloc(stagingBufferSize, 16);
@@ -6257,9 +6251,7 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			const u32 mipDepth  = data[i].depth ? data[i].depth
 				: desc.type == TextureType::Tex3D ? max<u32>(1, (desc.depth >> mipLevel)) : 1;
 
-			const size_t levelSize = (size_t(mipWidth * mipHeight * mipDepth) * bitsPerPixel) / 8;
-			const size_t alignedLevelSize =
-			    alignCeiling((u64(mipWidth * mipHeight * mipDepth) * bitsPerPixel), bitsPerElement) / 8;
+			const size_t levelSize = size_t(regionBytes(desc.format, {mipWidth, mipHeight, mipDepth}));
 
 			const u8* srcPixels = data[i].texels(pixels);
 			RUSH_ASSERT(srcPixels);
@@ -6278,8 +6270,8 @@ TextureVK TextureVK::create(const GfxTextureDesc& desc, const GfxTextureData* da
 			vkCmdCopyBufferToImage(uploadContext->m_commandBuffer, stagingBlock.buffer, res.image,
 			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bufferImageCopy);
 
-			stagingImagePixels += alignedLevelSize;
-			stagingImageOffset += alignedLevelSize;
+			stagingImagePixels += levelSize;
+			stagingImageOffset += levelSize;
 		}
 
 		res.currentLayout = uploadContext->addImageBarrier(res.image,
