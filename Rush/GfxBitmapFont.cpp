@@ -23,43 +23,6 @@ enum class BlockType
 #pragma pack(push)
 #pragma pack(1)
 
-struct InfoBlock
-{
-	s16  fontSize;
-	u8   flags;
-	u8   char_set;
-	u16  stretch_h;
-	u8   antialias;
-	u8   paddingUp;
-	u8   paddingRight;
-	u8   paddingDown;
-	u8   paddingLeft;
-	u8   paddingHoriz;
-	u8   paddingVert;
-	u8   outline;
-	char name[1];
-};
-
-struct CommonBlock
-{
-	u16 lineHeight;
-	u16 base;
-	u16 scaleWidth;
-	u16 scaleHeight;
-	u16 pages;
-	u8  bitfield;
-	u8  flags;
-	u8  chanA;
-	u8  chanR;
-	u8  chanG;
-	u8  chanB;
-};
-
-struct PagesBlock
-{
-	char names[1];
-};
-
 struct CharInfo
 {
 	u32 id;
@@ -72,23 +35,6 @@ struct CharInfo
 	s16 advanceX;
 	u8  page;
 	u8  chan;
-};
-
-struct CharsBlock
-{
-	CharInfo chars[1];
-};
-
-struct KerningPair
-{
-	u32 first;
-	u32 second;
-	u16 amount;
-};
-
-struct KerningBlock
-{
-	KerningPair pairs[1];
 };
 
 #pragma pack(pop)
@@ -120,117 +66,87 @@ bool BitmapFontDesc::read(DataStream& stream)
 		return false;
 	}
 
-	InfoBlock*    info    = nullptr;
-	CommonBlock*  common  = nullptr;
-	PagesBlock*   pages   = nullptr;
-	CharsBlock*   chars   = nullptr;
-	KerningBlock* kerning = nullptr;
+	DynamicArray<u8> info;
+	DynamicArray<u8> pages;
+	DynamicArray<u8> chars;
 
-	u32 charCount = 0;
-	// u32 kpairsCount = 0;
-	u32 pageCount  = 0;
-	u32 pageLength = 0;
-
-	u8 type;
+	u8 type = 0;
 	while (stream.read(&type, 1))
 	{
 		u32 blockSize = 0;
-		if (stream.read(&blockSize, 4) != 4)
+		if (stream.read(&blockSize, 4) != 4 || blockSize > stream.length() - stream.tell())
 		{
-			break;
+			RUSH_LOG_ERROR("BitmapFontDesc::read() file is truncated.");
+			return false;
 		}
 
-		BlockType blockType = (BlockType)type;
-
-		switch (blockType)
+		DynamicArray<u8> block(blockSize, noInit);
+		if (stream.read(block.data(), blockSize) != blockSize)
 		{
-		case BlockType::Info:
-			info = (InfoBlock*)allocateBytes(blockSize);
-			if (info)
-			{
-				stream.read(info, blockSize);
-			}
-			break;
+			RUSH_LOG_ERROR("BitmapFontDesc::read() file is truncated.");
+			return false;
+		}
+
+		switch (BlockType(type))
+		{
+		case BlockType::Info: info = std::move(block); break;
+		case BlockType::Pages: pages = std::move(block); break;
+		case BlockType::Chars: chars = std::move(block); break;
 		case BlockType::Common:
-			common = (CommonBlock*)allocateBytes(blockSize);
-			if (common)
-			{
-				stream.read(common, blockSize);
-			}
-			break;
-		case BlockType::Pages:
-			pages = (PagesBlock*)allocateBytes(blockSize);
-			if (pages)
-			{
-				stream.read(pages, blockSize);
-				pageLength = (u32)strlen(pages->names);
-				pageCount  = blockSize / (pageLength + 1);
-			}
-			break;
-		case BlockType::Chars:
-			chars = (CharsBlock*)allocateBytes(blockSize);
-			if (chars)
-			{
-				stream.read(chars, blockSize);
-				charCount = blockSize / sizeof(CharInfo);
-			}
-			break;
-		case BlockType::Kerning:
-			kerning = (KerningBlock*)allocateBytes(blockSize);
-			if (kerning)
-			{
-				stream.read(kerning, blockSize);
-				// kpairsCount = blockSize / sizeof(KerningPair);
-			}
-			break;
+		case BlockType::Kerning: break;
 		}
 	}
 
-	if (info && pages && chars)
-	{
-		m_size = (u32)fabs((float)info->fontSize);
-
-		// handle page info
-		m_pageCount          = pageCount;
-		u32 clamped_page_len = min<u32>(pageLength, sizeof(PageData) - 1);
-		for (u32 i = 0; i < m_pageCount; ++i)
-		{
-			memcpy(m_pages[i].filename, (char*)pages + (pageLength + 1) * i, clamped_page_len);
-			m_pages[i].filename[clamped_page_len] = 0;
-		}
-
-		// handle char into
-		for (u32 i = 0; i < 256; ++i)
-		{
-			memset(&m_chars[i], 0, sizeof(CharData));
-			m_chars[i].page = InvalidPage;
-		}
-
-		for (u32 i = 0; i < charCount; ++i)
-		{
-			u32 c = chars->chars[i].id;
-
-			m_chars[c].x        = chars->chars[i].x;
-			m_chars[c].y        = chars->chars[i].y;
-			m_chars[c].width    = chars->chars[i].width;
-			m_chars[c].height   = chars->chars[i].height;
-			m_chars[c].offsetX  = chars->chars[i].offsetX;
-			m_chars[c].offsetY  = chars->chars[i].offsetY;
-			m_chars[c].advanceX = chars->chars[i].advanceX;
-			m_chars[c].page     = chars->chars[i].page;
-			m_chars[c].chan     = chars->chars[i].chan;
-		}
-	}
-	else
+	s16 fontSize = 0;
+	if (info.size() < sizeof(fontSize) || pages.size() == 0 || chars.size() == 0)
 	{
 		RUSH_LOG_ERROR("BitmapFontDesc::read() Failed to load font data (info, pages or chars).");
+		return false;
 	}
 
-	deallocateBytes(info);
-	deallocateBytes(common);
-	deallocateBytes(pages);
-	deallocateBytes(chars);
-	deallocateBytes(kerning);
+	memcpy(&fontSize, info.data(), sizeof(fontSize));
+
+	const size_t nameLength = strnlen(reinterpret_cast<const char*>(pages.data()), pages.size());
+	const size_t pageCount  = pages.size() / (nameLength + 1);
+	if (pageCount == 0 || pageCount > MaxFontPages)
+	{
+		RUSH_LOG_ERROR("BitmapFontDesc::read() unsupported page block.");
+		return false;
+	}
+
+	BitmapFontDesc result;
+	result.m_size      = u32(abs(int(fontSize)));
+	result.m_pageCount = u32(pageCount);
+
+	for (size_t i = 0; i < pageCount; ++i)
+	{
+		memcpy(result.m_pages[i].filename, &pages[(nameLength + 1) * i], min(nameLength, sizeof(PageData) - 1));
+	}
+
+	for (CharData& charData : result.m_chars)
+	{
+		charData.page = InvalidPage;
+	}
+
+	const size_t charCount = chars.size() / sizeof(CharInfo);
+	for (size_t i = 0; i < charCount; ++i)
+	{
+		CharInfo c;
+		memcpy(&c, &chars[i * sizeof(CharInfo)], sizeof(c));
+
+		if (c.page >= pageCount)
+		{
+			RUSH_LOG_ERROR("BitmapFontDesc::read() character %u uses page %u of %u.", c.id, u32(c.page), result.m_pageCount);
+			return false;
+		}
+
+		if (c.id < RUSH_COUNTOF(result.m_chars))
+		{
+			result.m_chars[c.id] = {c.x, c.y, c.width, c.height, c.offsetX, c.offsetY, c.advanceX, c.page, c.chan};
+		}
+	}
+
+	*this = result;
 
 	return true;
 }
@@ -259,7 +175,7 @@ BitmapFontRenderer::BitmapFontRenderer(const void* headerData, size_t headerSize
     size_t pixelsSize, u32 width, u32 height, GfxFormat format)
 : m_scale(1.0f)
 {
-	MemDataStream fi(headerData, (u32)headerSize);
+	MemDataStream fi(headerData, headerSize);
 	m_fontDesc.read(fi);
 
 	GfxTextureDesc td = GfxTextureDesc::make2D(width, height, format);
@@ -369,9 +285,14 @@ Vec2 BitmapFontRenderer::measure(const char* str)
 
 void BitmapFontRenderer::createSprites()
 {
-	for (u8 c = 0; c < 255; ++c)
+	for (u32 c = 0; c < RUSH_COUNTOF(m_fontDesc.m_chars); ++c)
 	{
-		const BitmapFontDesc::CharData& data = m_fontDesc.m_chars[c];
+		BitmapFontDesc::CharData& data = m_fontDesc.m_chars[c];
+		if (data.page >= m_textureDesc.size())
+		{
+			data.page = BitmapFontDesc::InvalidPage;
+		}
+
 		if (data.page != BitmapFontDesc::InvalidPage)
 		{
 			GfxTextureDesc& textureDesc = m_textureDesc[data.page];
@@ -504,8 +425,8 @@ void EmbeddedFont_Blit6x8(u32* output, u32 width, u32 color, const char* str)
 {
 	while (*str)
 	{
-		int id = *str - ' ';
-		if (id <= '~' - ' ')
+		const u32 id = u32(u8(*str)) - u32(' ');
+		if (id <= u32('~' - ' '))
 		{
 			u32 m0 = g_embeddedFontBitmap6x8[id * 2 + 0];
 			u32 m1 = g_embeddedFontBitmap6x8[id * 2 + 1];
