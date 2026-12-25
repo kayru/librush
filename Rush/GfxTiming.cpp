@@ -257,6 +257,18 @@ static GfxQueueTime computeQueueTime(DynamicArray<GfxTimingInterval>& intervals,
 	return result;
 }
 
+static u64 computeIdleTime(const DynamicArray<GfxCpuInterval>& busy, u64 beginNs, u64 endNs)
+{
+	u64 result = 0;
+	for (size_t i = 1; i < busy.size(); ++i)
+	{
+		const u64 gapBegin = std::max(busy[i - 1].endNs, beginNs);
+		const u64 gapEnd   = std::min(busy[i].beginNs, endNs);
+		result += gapEnd > gapBegin ? gapEnd - gapBegin : 0;
+	}
+	return result;
+}
+
 void GfxTimingCollector::buildOutput(GfxTimingFrame& frame)
 {
 	for (u32 i = 0; i < u32(GfxContextType::count); ++i)
@@ -333,6 +345,17 @@ void GfxTimingCollector::buildOutput(GfxTimingFrame& frame)
 			RUSH_ASSERT(frame.boundaryQueues[record.beginBoundary] == record.queue);
 			scope.beginNs = values[record.beginBoundary];
 			scope.endNs   = record.endBoundary != GfxTimingInvalidIndex ? values[record.endBoundary] : scope.beginNs;
+			if (record.workBeginNs != GfxTimingInvalidTime)
+			{
+				scope.beginNs = std::clamp(record.workBeginNs, scope.beginNs, scope.endNs);
+			}
+			if (record.parent != GfxTimingInvalidIndex)
+			{
+				scope.beginNs = std::max(scope.beginNs, frame.output[record.parent].beginNs);
+				scope.endNs   = std::max(scope.endNs, scope.beginNs);
+			}
+			scope.busyNs = scope.endNs - scope.beginNs
+			    - computeIdleTime(frame.busyIntervals[u32(record.queue)], scope.beginNs, scope.endNs);
 		}
 		else
 		{

@@ -59,6 +59,7 @@ struct GfxScopeTime
 	GfxContextType queue   = GfxContextType::Graphics; // scopes nest and chain per queue
 	u64            beginNs = 0;       // CPU clock: std::chrono::steady_clock nanoseconds
 	u64            endNs   = 0;
+	u64            busyNs  = 0;       // endNs - beginNs without the gaps between the frame's command buffers
 };
 
 struct GfxQueueTime

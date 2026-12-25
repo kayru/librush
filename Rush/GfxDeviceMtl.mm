@@ -518,6 +518,7 @@ void GfxDevice::beginFrame()
 	Gfx_RecordDisplayWait(m_stats, waitBegin, Timer::nowNs());
 
 	drainCompletedDestructionEpochs();
+	trimUploadChunks();
 
 	pollTiming();
 	m_timing.beginFrame(m_frameCount);
@@ -1253,6 +1254,23 @@ void GfxDevice::resolveTimingFrame(TimingFrame& frame)
 			if (!dropped && running != GfxTimingInvalidTime)
 			{
 				frame.boundaryNs[b] = u64(s64(running) + hostToSteady);
+			}
+		}
+
+		for (GfxTimingScopeRecord& scope : frame.scopes)
+		{
+			if (scope.endBoundary == GfxTimingInvalidIndex)
+			{
+				continue;
+			}
+
+			for (u32 i = frame.boundaryEncoders[scope.beginBoundary]; i < frame.boundaryEncoders[scope.endBoundary]; ++i)
+			{
+				const u32 sample = frame.encoders[i].startSample;
+				if (sample != GfxTimingInvalidIndex && isValidSample(samples[sample]))
+				{
+					scope.workBeginNs = min(scope.workBeginNs, u64(s64(gpuToHost(samples[sample])) + hostToSteady));
+				}
 			}
 		}
 	}
@@ -2187,7 +2205,8 @@ void BufferMTL::destroy()
 {
 	if (nativeFromUploadRing)
 	{
-		native = nil; // owned by the upload ring
+		[native release];
+		native = nil;
 	}
 
 	if (g_device)
@@ -2419,8 +2438,6 @@ void GfxDevice::DestructionQueue::flush()
 
 GfxDevice::UploadAllocation GfxDevice::allocateUpload(u64 size, u64 alignment)
 {
-	static constexpr u64 ChunkSize = 4 * 1024 * 1024;
-
 	u64 offset = alignCeilingPow2(m_uploadOffset, alignment);
 	if (!m_uploadChunk.buffer || offset + size > m_uploadChunk.size)
 	{
@@ -2430,20 +2447,36 @@ GfxDevice::UploadAllocation GfxDevice::allocateUpload(u64 size, u64 alignment)
 		}
 		m_uploadChunk = {};
 
+		// Small requests never take an oversized chunk: regular uploads would keep it from going idle
+		const u64 maxSize = size <= UploadChunkSize ? UploadChunkSize : ~0ull;
+		size_t    best    = m_freeUploadChunks.size();
 		for (size_t i = 0; i < m_freeUploadChunks.size(); ++i)
 		{
-			if (m_freeUploadChunks[i].size >= size)
+			const UploadChunk& chunk = m_freeUploadChunks[i];
+			if (chunk.size < size || chunk.size > maxSize)
 			{
-				m_uploadChunk       = m_freeUploadChunks[i];
-				m_freeUploadChunks[i] = m_freeUploadChunks.back();
-				m_freeUploadChunks.pop_back();
-				break;
+				continue;
 			}
+
+			const bool better = best == m_freeUploadChunks.size() || chunk.size < m_freeUploadChunks[best].size
+				|| (chunk.size == m_freeUploadChunks[best].size && chunk.idleFrames < m_freeUploadChunks[best].idleFrames);
+			if (better)
+			{
+				best = i;
+			}
+		}
+
+		if (best != m_freeUploadChunks.size())
+		{
+			m_uploadChunk            = m_freeUploadChunks[best];
+			m_uploadChunk.idleFrames = 0;
+			m_freeUploadChunks[best] = m_freeUploadChunks.back();
+			m_freeUploadChunks.pop_back();
 		}
 
 		if (!m_uploadChunk.buffer)
 		{
-			m_uploadChunk.size   = max(size, ChunkSize);
+			m_uploadChunk.size   = max(size, UploadChunkSize);
 			m_uploadChunk.buffer = [m_metalDevice newBufferWithLength:m_uploadChunk.size
 			                                                  options:MTLResourceStorageModeShared];
 		}
@@ -2458,6 +2491,20 @@ GfxDevice::UploadAllocation GfxDevice::allocateUpload(u64 size, u64 alignment)
 	result.offset = offset;
 	result.data   = static_cast<u8*>([m_uploadChunk.buffer contents]) + offset;
 	return result;
+}
+
+void GfxDevice::trimUploadChunks()
+{
+	for (size_t i = 0; i < m_freeUploadChunks.size(); ++i)
+	{
+		if (++m_freeUploadChunks[i].idleFrames > MaxUploadIdleFrames)
+		{
+			[m_freeUploadChunks[i].buffer release];
+			m_freeUploadChunks[i] = m_freeUploadChunks.back();
+			m_freeUploadChunks.pop_back();
+			break;
+		}
+	}
 }
 
 void GfxDevice::sealDestructionEpoch(GfxProgressId progressId)
@@ -2583,7 +2630,11 @@ static void markDirtyIfBound(GfxContext* rc, GfxBufferArg h)
 
 static void* renameToUploadRing(BufferMTL& buffer, u32 size)
 {
-	if (!buffer.nativeFromUploadRing)
+	if (buffer.nativeFromUploadRing)
+	{
+		[buffer.native release];
+	}
+	else
 	{
 		g_device->enqueueDestroy(buffer.native);
 		buffer.nativeFromUploadRing = true;
@@ -2591,7 +2642,7 @@ static void* renameToUploadRing(BufferMTL& buffer, u32 size)
 
 	const GfxDevice::UploadAllocation upload = g_device->allocateUpload(size, 256);
 	buffer.residentEncoder = 0;
-	buffer.native = upload.buffer;
+	buffer.native = [upload.buffer retain];
 	buffer.offset = upload.offset;
 	buffer.size   = size;
 	return upload.data;
@@ -3101,20 +3152,14 @@ static EncoderSetup prepareEncoder()
 	}
 
 	GfxDevice::TimingEncoder encoder;
-	const bool sampleStart = frame->encoders.empty();
-	const u32 slot = g_device->acquireSamples(*frame, sampleStart ? 2 : 1);
+	const u32 slot = g_device->acquireSamples(*frame, 2);
 	if (slot != GfxTimingInvalidIndex)
 	{
 		setup.sampleBuffer = g_device->m_sampleBlocks[frame->sampleBlocks[slot / GfxDevice::SampleBlockSize].block];
-		u32 local = slot % GfxDevice::SampleBlockSize;
-		u32 global = slot;
-		if (sampleStart)
-		{
-			setup.startIndex = local++;
-			encoder.startSample = global++;
-		}
-		setup.endIndex = local;
-		encoder.endSample = global;
+		setup.startIndex = slot % GfxDevice::SampleBlockSize;
+		setup.endIndex = setup.startIndex + 1;
+		encoder.startSample = slot;
+		encoder.endSample = slot + 1;
 	}
 	else
 	{
@@ -3809,13 +3854,19 @@ void Gfx_ResolveImage(GfxContext* rc, GfxTextureArg src, GfxTextureArg dst)
 	[encoder endEncoding];
 }
 
+static u32 blockSide(GfxFormat format) { return isGfxFormatBlockCompressed(format) ? 4 : 1; }
+
+static u32 rowBytes(GfxFormat format, u32 width)
+{
+	const u32 side = blockSide(format);
+	return divUp(width, side) * side * side * getBitsPerPixel(format) / 8;
+}
+
 GfxImageCopyInfo Gfx_GetImageCopyInfo(GfxFormat format, Tuple3u size)
 {
-	const u32 bpp = getBitsPerPixel(format);
-	const u32 rawBytesPerRow = size.x * bpp / 8;
 	GfxImageCopyInfo info;
-	info.bytesPerRow = (rawBytesPerRow + 0xFF) & ~0xFFu;
-	info.rowCount    = size.y;
+	info.bytesPerRow = (rowBytes(format, size.x) + 0xFF) & ~0xFFu;
+	info.rowCount    = divUp(size.y, blockSide(format));
 	return info;
 }
 
@@ -3868,14 +3919,6 @@ static Tuple3u regionExtent(const GfxTextureDesc& desc, const GfxImageRegion& re
 {
 	const Tuple3u size = region.size;
 	return size.x == 0 && size.y == 0 && size.z == 0 ? mipExtent(desc, region.mipLevel) : size;
-}
-
-static u32 blockSide(GfxFormat format) { return isGfxFormatBlockCompressed(format) ? 4 : 1; }
-
-static u32 rowBytes(GfxFormat format, u32 width)
-{
-	const u32 side = blockSide(format);
-	return divUp(width, side) * side * side * getBitsPerPixel(format) / 8;
 }
 
 static u32 textureSlices(const GfxTextureDesc& desc)
@@ -4514,6 +4557,16 @@ void Gfx_DispatchIndirect(GfxContext* rc, GfxBufferArg argsBuffer, size_t argsBu
 		threadsPerThreadgroup:MTLSizeMake(pipeline.workGroupSize.x, pipeline.workGroupSize.y, pipeline.workGroupSize.z)];
 }
 
+static u32 computeTriangleCount(MTLPrimitiveType primitiveType, u32 vertexCount)
+{
+	switch (primitiveType)
+	{
+	case MTLPrimitiveTypeTriangle: return vertexCount / 3;
+	case MTLPrimitiveTypeTriangleStrip: return vertexCount < 3 ? 0 : vertexCount - 2;
+	default: return 0;
+	}
+}
+
 void Gfx_Draw(GfxContext* rc, u32 firstVertex, u32 vertexCount)
 {
 	rc->applyState();
@@ -4523,6 +4576,7 @@ void Gfx_Draw(GfxContext* rc, u32 firstVertex, u32 vertexCount)
 		vertexCount:vertexCount];
 
 	g_device->m_stats.vertices += vertexCount;
+	g_device->m_stats.triangles += computeTriangleCount(rc->m_primitiveType, vertexCount);
 	g_device->m_stats.drawCalls++;
 }
 
@@ -4541,6 +4595,7 @@ void Gfx_DrawIndexed(GfxContext* rc, u32 indexCount, u32 firstIndex, u32 baseVer
 	 baseInstance:0];
 
 	g_device->m_stats.vertices += indexCount;
+	g_device->m_stats.triangles += computeTriangleCount(rc->m_primitiveType, indexCount);
 	g_device->m_stats.drawCalls++;
 }
 
@@ -4570,6 +4625,7 @@ void Gfx_DrawIndexed(GfxContext* rc, u32 indexCount, u32 firstIndex, u32 baseVer
 	 baseInstance:0];
 
 	g_device->m_stats.vertices += indexCount;
+	g_device->m_stats.triangles += computeTriangleCount(rc->m_primitiveType, indexCount);
 	g_device->m_stats.drawCalls++;
 }
 
@@ -4589,6 +4645,7 @@ void Gfx_DrawIndexedInstanced(GfxContext* rc, u32 indexCount, u32 firstIndex, u3
 	 baseInstance:instanceOffset];
 
 	g_device->m_stats.vertices += indexCount * instanceCount;
+	g_device->m_stats.triangles += computeTriangleCount(rc->m_primitiveType, indexCount) * instanceCount;
 	g_device->m_stats.drawCalls++;
 }
 

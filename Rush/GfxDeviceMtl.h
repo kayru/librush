@@ -394,8 +394,9 @@ public:
 	// per-frame upload memory
 	struct UploadChunk
 	{
-		id<MTLBuffer> buffer = nil;
-		u64           size   = 0;
+		id<MTLBuffer> buffer     = nil;
+		u64           size       = 0;
+		u32           idleFrames = 0;
 	};
 
 	struct UploadAllocation
@@ -417,7 +418,11 @@ public:
 	DynamicArray<UploadChunk>         m_freeUploadChunks;
 	DynamicArray<RetiredUploadChunks> m_retiredUploadChunks;
 
+	static constexpr u64 UploadChunkSize     = 4 * 1024 * 1024;
+	static constexpr u32 MaxUploadIdleFrames = 120;
+
 	UploadAllocation allocateUpload(u64 size, u64 alignment);
+	void             trimUploadChunks();
 
 	bool                        m_poisonResources     = false;
 	id<MTLCommandBuffer>        m_uploadCommandBuffer = nil;

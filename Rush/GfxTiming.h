@@ -26,6 +26,7 @@ struct GfxTimingScopeRecord
 	GfxContextType queue      = GfxContextType::Graphics;
 	u32         beginBoundary = GfxTimingInvalidIndex;
 	u32         endBoundary   = GfxTimingInvalidIndex;
+	u64         workBeginNs   = GfxTimingInvalidTime;
 };
 
 // Lives from Gfx_BeginFrame until its results are delivered. Backends derive from it.
