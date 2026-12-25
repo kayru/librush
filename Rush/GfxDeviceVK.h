@@ -236,6 +236,7 @@ struct MemoryBlockVK
 	VkBuffer       buffer       = VK_NULL_HANDLE;
 	void*          mappedBuffer = nullptr;
 	u64            deviceAddress = 0;
+	u32            idleFrames    = 0;
 };
 
 // Buffer and image memory: blocks per memory type, sub-allocated with RangeAllocator.
@@ -298,6 +299,7 @@ public:
 	bool                        m_hostVisible = false;
 
 	static const u32 m_defaultBlockSize = 16 * 1024 * 1024;
+	static const u32 m_maxIdleFrames    = 120;
 };
 
 struct DescriptorPoolVK

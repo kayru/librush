@@ -2303,6 +2303,17 @@ void GfxDevice::endFrame()
 			m_pendingDestructionQueue->push(TransientMemoryBlockVK{block, allocator});
 		}
 		allocator->m_fullBlocks.clear();
+
+		for (size_t i = 0; i < allocator->m_availableBlocks.size(); ++i)
+		{
+			MemoryBlockVK& block = allocator->m_availableBlocks[i];
+			if (++block.idleFrames > MemoryAllocatorVK::m_maxIdleFrames)
+			{
+				allocator->freeBlock(block, false);
+				allocator->m_availableBlocks.remove(i);
+				break;
+			}
+		}
 	}
 }
 
@@ -2410,7 +2421,8 @@ MemoryBlockVK MemoryAllocatorVK::alloc(u64 size, u64 alignment)
 		result.mappedBuffer = offsetPtr(currentBlock.mappedBuffer, (size_t)alignedOffset);
 		result.deviceAddress = currentBlock.deviceAddress + alignedOffset;
 
-		currentBlock.offset = alignedOffset + size;
+		currentBlock.offset     = alignedOffset + size;
+		currentBlock.idleFrames = 0;
 
 		return result;
 	}
