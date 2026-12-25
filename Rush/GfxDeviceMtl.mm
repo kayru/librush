@@ -513,6 +513,10 @@ void GfxDevice::createDefaultDepthBuffer(u32 width, u32 height)
 
 void GfxDevice::beginFrame()
 {
+	const u64 waitBegin = Timer::nowNs();
+	m_frameSlots->acquire();
+	Gfx_RecordDisplayWait(m_stats, waitBegin, Timer::nowNs());
+
 	drainCompletedDestructionEpochs();
 
 	pollTiming();
@@ -710,6 +714,10 @@ GfxProgressId Gfx_Present()
 	const u64 progressValue = g_device->m_nextProgressId++;
 	[g_device->m_commandBuffer encodeSignalEvent:g_device->m_progressEvent value:progressValue];
 	g_device->popCommandBufferMarkers();
+	const std::shared_ptr<GfxDevice::FrameSlots> frameSlots = g_device->m_frameSlots;
+	[commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+		frameSlots->release();
+	}];
 	g_device->commitCommandBuffer(g_device->m_commandBuffer, "present");
 	if (transactionDrawable)
 	{

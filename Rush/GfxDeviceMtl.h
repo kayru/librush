@@ -12,6 +12,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 
 #if defined(RUSH_PLATFORM_IOS)
 #import <UIKit/UIKit.h>
@@ -340,6 +341,10 @@ public:
 	};
 	std::shared_ptr<PresentFeedback> m_presentFeedback = std::make_shared<PresentFeedback>();
 #endif
+	static constexpr u32 MaxFramesInFlight = 3;
+	using FrameSlots = std::counting_semaphore<MaxFramesInFlight>;
+	std::shared_ptr<FrameSlots> m_frameSlots = std::make_shared<FrameSlots>(MaxFramesInFlight);
+
 	static constexpr u32 MaxQueuedPresentTimings = 64;
 	u64 m_nextPresentId = 1;
 	u64 m_lastPresentId = 0;
