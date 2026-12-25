@@ -7281,10 +7281,10 @@ void Gfx_ResolveImage(GfxContext* rc, GfxTextureArg src, GfxTextureArg dst) { rc
 
 GfxImageCopyInfo Gfx_GetImageCopyInfo(GfxFormat format, Tuple3u size)
 {
-	const u32 bpp = getBitsPerPixel(format);
+	const TexelBlock block = texelBlock(format);
 	GfxImageCopyInfo info;
-	info.bytesPerRow = size.x * bpp / 8;
-	info.rowCount    = size.y;
+	info.bytesPerRow = divUp(size.x, block.side) * block.bytes;
+	info.rowCount    = divUp(size.y, block.side);
 	return info;
 }
 
@@ -7581,7 +7581,7 @@ inline u32 computeTriangleCount(GfxPrimitive primitiveType, u32 vertexCount)
 	switch (primitiveType)
 	{
 	case GfxPrimitive::TriangleList: return vertexCount / 3;
-	case GfxPrimitive::TriangleStrip: return vertexCount - 2;
+	case GfxPrimitive::TriangleStrip: return max(vertexCount, 2u) - 2;
 	default: return 0; ;
 	}
 }
@@ -7631,7 +7631,7 @@ static void drawIndexed(GfxContext* rc, u32 indexCount, u32 firstIndex, u32 base
 	if (rc->m_pending.renderPipeline.valid())
 	{
 		const RenderPipelineVK& rp = g_device->m_resources.renderPipelines[rc->m_pending.renderPipeline];
-		g_device->m_stats.triangles += computeTriangleCount(rp.desc.primitive, indexCount);
+		g_device->m_stats.triangles += computeTriangleCount(rp.desc.primitive, indexCount) * instanceCount;
 	}
 }
 

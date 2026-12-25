@@ -711,7 +711,11 @@ inline void Gfx_SetStorageImage(GfxContext* ctx, u32 idx, GfxTextureArg h) {}
 inline void Gfx_SetStorageBuffer(GfxContext* ctx, u32 idx, GfxBufferArg h) {}
 inline void Gfx_SetConstantBuffer(GfxContext* ctx, u32 index, GfxBufferArg h, size_t offset) {}
 inline void Gfx_ResolveImage(GfxContext* ctx, GfxTextureArg src, GfxTextureArg dst) {}
-inline GfxImageCopyInfo Gfx_GetImageCopyInfo(GfxFormat format, Tuple3u size) { return {size.x * getBitsPerPixel(format) / 8, size.y}; }
+inline GfxImageCopyInfo Gfx_GetImageCopyInfo(GfxFormat format, Tuple3u size)
+{
+	const u32 side = isGfxFormatBlockCompressed(format) ? 4 : 1;
+	return {divUp(size.x, side) * side * side * getBitsPerPixel(format) / 8, divUp(size.y, side)};
+}
 inline GfxImageCopyInfo Gfx_CopyTextureToBuffer(GfxContext*, GfxTextureArg, const GfxImageRegion&, GfxBufferArg, u64) { return {}; }
 inline void Gfx_Dispatch(GfxContext* ctx, u32 sizeX, u32 sizeY, u32 sizeZ) {}
 inline void Gfx_Dispatch(GfxContext* ctx, u32 sizeX, u32 sizeY, u32 sizeZ, const void* pushConstants, u32 pushConstantsSize) {}

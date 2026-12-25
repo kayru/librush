@@ -99,6 +99,7 @@ GfxFormat convert(rush_gfx_format fmt)
 	case RUSH_GFX_FORMAT_BC2_UNORM_SRGB   : return GfxFormat_BC2_Unorm_sRGB;
 	case RUSH_GFX_FORMAT_ASTC_4x4_UNORM   : return GfxFormat_ASTC_4x4_Unorm;
 	case RUSH_GFX_FORMAT_ASTC_4x4_SRGB    : return GfxFormat_ASTC_4x4_sRGB;
+	case RUSH_GFX_FORMAT_RGB10A2_UNORM    : return GfxFormat_RGB10A2_Unorm;
 	}
 }
 
@@ -143,6 +144,7 @@ rush_gfx_format convert(GfxFormat fmt)
 	case GfxFormat_BC2_Unorm_sRGB   : return RUSH_GFX_FORMAT_BC2_UNORM_SRGB;
 	case GfxFormat_ASTC_4x4_Unorm   : return RUSH_GFX_FORMAT_ASTC_4x4_UNORM;
 	case GfxFormat_ASTC_4x4_sRGB    : return RUSH_GFX_FORMAT_ASTC_4x4_SRGB;
+	case GfxFormat_RGB10A2_Unorm    : return RUSH_GFX_FORMAT_RGB10A2_UNORM;
 	}
 }
 
@@ -536,6 +538,7 @@ rush_gfx_texture rush_gfx_create_texture(const rush_gfx_texture_desc* in_desc, c
 	GfxTextureData* data = (GfxTextureData*)alloca(sizeof(GfxTextureData) * count);
 	for (uint32_t i=0; i<count; ++i)
 	{
+		data[i] = GfxTextureData{};
 		if (pixels)
 		{
 			data[i].offset = in_data[i].offset;
@@ -593,9 +596,9 @@ static GfxRenderTargetDesc convertRenderTargetConfig(const rush_gfx_render_targe
 	GfxRenderTargetDesc config;
 	for (u32 i = 0; i < GfxRenderTargetDesc::MaxTargets; ++i)
 	{
-		config.colorFormats[i] = GfxFormat(in.color_formats[i]);
+		config.colorFormats[i] = convert(in.color_formats[i]);
 	}
-	config.depthFormat  = GfxFormat(in.depth_format);
+	config.depthFormat  = convert(in.depth_format);
 	config.sampleCount  = in.sample_count;
 	return config;
 }
@@ -606,14 +609,7 @@ static GfxShaderBindingDesc convertBindings(const rush_gfx_shader_bindings_desc&
 	bindings.useDefaultDescriptorSet = in.use_default_descriptor_set;
 	for (u32 i = 0; i < in.descriptor_set_count && i < GfxShaderBindingDesc::MaxDescriptorSets; ++i)
 	{
-		if (i == 0 && bindings.useDefaultDescriptorSet)
-		{
-			(GfxDescriptorSetDesc&)bindings = convert(in.descriptor_sets[0]);
-		}
-		else
-		{
-			bindings.descriptorSets[i] = convert(in.descriptor_sets[i]);
-		}
+		bindings.descriptorSets[i] = convert(in.descriptor_sets[i]);
 	}
 	return bindings;
 }
@@ -681,9 +677,9 @@ static rush_gfx_render_target_config convertRenderTargetConfigOut(const GfxRende
 	rush_gfx_render_target_config config = {};
 	for (u32 i = 0; i < GfxRenderTargetDesc::MaxTargets; ++i)
 	{
-		config.color_formats[i] = rush_gfx_format(in.colorFormats[i]);
+		config.color_formats[i] = convert(in.colorFormats[i]);
 	}
-	config.depth_format  = rush_gfx_format(in.depthFormat);
+	config.depth_format  = convert(in.depthFormat);
 	config.sample_count  = in.sampleCount;
 	return config;
 }
