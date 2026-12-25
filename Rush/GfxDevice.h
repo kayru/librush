@@ -138,7 +138,8 @@ struct GfxPresentTiming
 
 struct GfxDisplayTiming
 {
-	u64 refreshNs = 0;
+	u64  refreshNs       = 0;
+	bool variableRefresh = false;
 };
 
 struct GfxConfig

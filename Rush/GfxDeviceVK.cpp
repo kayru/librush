@@ -4863,11 +4863,12 @@ void GfxDevice::pollPresentTimings()
 		{
 			m_timingPropertiesCounter = props.timingPropertiesCounter;
 			m_displayTiming.refreshNs = timing.refreshDuration;
+			m_displayTiming.variableRefresh = timing.refreshInterval == UINT64_MAX;
 			const u64 change = max(m_displayTiming.refreshNs, m_loggedRefreshNs) - min(m_displayTiming.refreshNs, m_loggedRefreshNs);
 			if (change * 200 > m_loggedRefreshNs)
 			{
 				m_loggedRefreshNs = m_displayTiming.refreshNs;
-				RUSH_LOG("Display refresh: %.3f ms", double(timing.refreshDuration) * 1e-6);
+				RUSH_LOG("Display refresh: %.3f ms%s", double(timing.refreshDuration) * 1e-6, m_displayTiming.variableRefresh ? " (variable)" : "");
 			}
 		}
 	}
