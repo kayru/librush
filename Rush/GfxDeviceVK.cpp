@@ -982,7 +982,6 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 	if (m_supportedExtensions.EXT_present_timing)
 	{
 		m_presentTimingFeatures.presentAtAbsoluteTime = VK_FALSE;
-		m_presentTimingFeatures.presentAtRelativeTime = VK_FALSE;
 		m_presentTimingFeatures.pNext   = m_physicalDeviceFeatures2.pNext;
 		m_physicalDeviceFeatures2.pNext = &m_presentTimingFeatures;
 	}
@@ -1963,6 +1962,7 @@ void GfxDevice::createSwapChain()
 
 	m_swapChainPresentId   = false;
 	m_swapChainTimingStage = 0;
+	m_swapChainRelativePresent = false;
 
 	if (m_supportedExtensions.KHR_present_id2)
 	{
@@ -1989,6 +1989,9 @@ void GfxDevice::createSwapChain()
 						break;
 					}
 				}
+
+				m_swapChainRelativePresent = m_swapChainTimingStage && m_presentTimingFeatures.presentAtRelativeTime && timing.presentAtRelativeTimeSupported
+					&& (pendingPresentMode == VK_PRESENT_MODE_FIFO_KHR || pendingPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
 			}
 		}
 	}
@@ -4307,7 +4310,22 @@ GfxProgressId Gfx_Present()
 		if (g_device->m_swapChainPresentId)
 		{
 			presentInfo.pNext = &presentIds;
-			if (g_device->reservePresentTimingSlot())
+			const bool timed = g_device->reservePresentTimingSlot();
+			const bool held  = g_device->m_caps.minPresentDuration && g_device->m_minPresentDurationNs != 0
+				&& g_device->m_presentTimeDomain != VK_TIME_DOMAIN_MAX_ENUM_KHR;
+			if (!timed)
+			{
+				timingInfo.presentStageQueries = 0;
+			}
+
+			if (held)
+			{
+				timingInfo.flags      = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT | VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
+				timingInfo.targetTime = g_device->m_minPresentDurationNs;
+				timingInfo.targetTimeDomainPresentStage = g_device->m_swapChainTimingStage;
+			}
+
+			if (timed || held)
 			{
 				presentIds.pNext = &timingsInfo;
 			}
@@ -4386,6 +4404,8 @@ GfxProgressId Gfx_Present()
 
 	return GfxProgressId{progressValue};
 }
+
+void Gfx_SetMinPresentDuration(u64 ns) { g_device->m_minPresentDurationNs = ns; }
 
 void Gfx_SetPresentInterval(u32 interval)
 {
@@ -4714,6 +4734,7 @@ void GfxDevice::createPresentTiming()
 	}
 
 	m_caps.presentTimingStage = toPresentStage(m_swapChainTimingStage);
+	m_caps.minPresentDuration = m_swapChainTimingStage && m_swapChainRelativePresent;
 }
 
 bool GfxDevice::reservePresentTimingSlot()

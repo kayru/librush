@@ -223,6 +223,7 @@ struct GfxCapability
 	u32 rtSbtAlignment = 0;
 
 	GfxPresentStage presentTimingStage = GfxPresentStage::None;
+	bool            minPresentDuration = false;
 	u32             presentModes       = 1u << u32(GfxPresentMode::Fifo);
 
 	bool supportsPresentMode(GfxPresentMode mode) const { return (presentModes >> u32(mode)) & 1; }
@@ -307,6 +308,7 @@ void                 Gfx_BeginFrame();
 void                 Gfx_EndFrame();
 GfxProgressId        Gfx_Present();                // submit commands + present swapchain, return progress ID
 void                 Gfx_SetPresentInterval(u32 interval);
+void                 Gfx_SetMinPresentDuration(u64 ns);
 void                 Gfx_SetPresentMode(GfxPresentMode mode);
 GfxPresentMode       Gfx_GetPresentMode();
 void                 Gfx_SetOutputMode(GfxOutputMode mode);
@@ -647,6 +649,7 @@ inline void Gfx_BeginFrame() {}
 inline void Gfx_EndFrame() {}
 inline GfxProgressId Gfx_Present() { return {}; }
 inline void Gfx_SetPresentInterval(u32 interval) {}
+inline void Gfx_SetMinPresentDuration(u64) {}
 inline void Gfx_SetPresentMode(GfxPresentMode) {}
 inline GfxPresentMode Gfx_GetPresentMode() { return GfxPresentMode::Fifo; }
 inline void Gfx_SetOutputMode(GfxOutputMode) {}

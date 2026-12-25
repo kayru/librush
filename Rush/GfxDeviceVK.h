@@ -642,6 +642,8 @@ public:
 	bool m_surfaceCapabilities2 = false;
 	bool                  m_swapChainPresentId   = false;
 	VkPresentStageFlagsEXT m_swapChainTimingStage = 0;
+	bool                   m_swapChainRelativePresent = false;
+	u64                    m_minPresentDurationNs = 0;
 	u64                    m_swapChainFirstPresentId = 1;
 	u64                    m_nextPresentId  = 1;
 	u64                    m_lastPresentId  = 0;

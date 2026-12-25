@@ -343,6 +343,7 @@ public:
 	static constexpr u32 MaxQueuedPresentTimings = 64;
 	u64 m_nextPresentId = 1;
 	u64 m_lastPresentId = 0;
+	u64 m_minPresentDurationNs = 0;
 	GfxDisplayTiming m_displayTiming;
 	void updateDisplayTiming();
 

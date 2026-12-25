@@ -362,6 +362,7 @@ GfxDevice::GfxDevice(Window* _window, const GfxConfig& cfg)
 		applyOutputMode();
 #if !TARGET_OS_SIMULATOR
 		m_caps.presentTimingStage = GfxPresentStage::FirstPixelOut;
+		m_caps.minPresentDuration = true;
 #endif
 #if !defined(RUSH_PLATFORM_IOS)
 		m_caps.presentModes |= 1u << u32(GfxPresentMode::Immediate);
@@ -666,6 +667,7 @@ GfxProgressId Gfx_Present()
 	timing.closeOpenScopes(GfxContextType::Graphics, []() { return g_device->timingBoundary(); });
 
 	g_device->m_lastPresentId = 0;
+	[[maybe_unused]] const double minDuration = g_device->m_caps.minPresentDuration ? double(g_device->m_minPresentDurationNs) * 1e-9 : 0.0;
 	const id<MTLCommandBuffer> commandBuffer = g_device->m_commandBuffer;
 	const id<CAMetalDrawable> transactionDrawable = !g_device->m_headless && g_device->m_metalLayer.presentsWithTransaction ? g_device->m_drawable : nil;
 	if (!g_device->m_headless && g_device->m_drawable)
@@ -692,7 +694,16 @@ GfxProgressId Gfx_Present()
 #endif
 		if (!transactionDrawable)
 		{
-			[g_device->m_commandBuffer presentDrawable:g_device->m_drawable];
+#if !TARGET_OS_SIMULATOR
+			if (minDuration > 0.0)
+			{
+				[g_device->m_commandBuffer presentDrawable:g_device->m_drawable afterMinimumDuration:minDuration];
+			}
+			else
+#endif
+			{
+				[g_device->m_commandBuffer presentDrawable:g_device->m_drawable];
+			}
 		}
 	}
 
@@ -703,7 +714,16 @@ GfxProgressId Gfx_Present()
 	if (transactionDrawable)
 	{
 		[commandBuffer waitUntilScheduled];
-		[transactionDrawable present];
+#if !TARGET_OS_SIMULATOR
+		if (minDuration > 0.0)
+		{
+			[transactionDrawable presentAfterMinimumDuration:minDuration];
+		}
+		else
+#endif
+		{
+			[transactionDrawable present];
+		}
 	}
 
 	g_device->sealDestructionEpoch(GfxProgressId{progressValue});
@@ -861,6 +881,8 @@ void GfxDevice::applyPresentInterval(u32 interval)
 	m_presentMode = interval != 0 ? GfxPresentMode::Fifo : GfxPresentMode::Immediate;
 #endif
 }
+
+void Gfx_SetMinPresentDuration(u64 ns) { g_device->m_minPresentDurationNs = ns; }
 
 void Gfx_SetPresentInterval(u32 interval)
 {
