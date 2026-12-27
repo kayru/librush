@@ -5,6 +5,7 @@
 #include "UtilFile.h"
 #include "UtilImage.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mach/mach_time.h>
@@ -2166,6 +2167,29 @@ static MTLSamplerMipFilter convertMipFilter(GfxTextureFilter filter)
 	}
 }
 
+static void setMipLodBias(MTLSamplerDescriptor* samplerDescriptor, float bias)
+{
+	if (bias == 0.0f)
+	{
+		return;
+	}
+
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000)
+	if (@available(macOS 26.0, iOS 26.0, *))
+	{
+		samplerDescriptor.lodBias = bias;
+		return;
+	}
+#endif
+
+	static std::atomic<bool> warningReported = false;
+	if (!warningReported.exchange(true))
+	{
+		Log::warning("Sampler mip LOD bias requires macOS 26 or iOS 26");
+	}
+}
+
 GfxOwn<GfxSampler> Gfx_CreateSamplerState(const GfxSamplerDesc& desc)
 {
 	MTLSamplerDescriptor* samplerDescriptor = [MTLSamplerDescriptor new];
@@ -2181,6 +2205,8 @@ GfxOwn<GfxSampler> Gfx_CreateSamplerState(const GfxSamplerDesc& desc)
 	samplerDescriptor.mipFilter = convertMipFilter(desc.filterMip);
 
 	samplerDescriptor.maxAnisotropy = (int)desc.anisotropy;
+
+	setMipLodBias(samplerDescriptor, desc.mipLodBias);
 
 	if (desc.compareEnable)
 	{
