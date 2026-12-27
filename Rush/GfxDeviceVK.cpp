@@ -98,6 +98,12 @@ void releaseResource(ResourcePool<ObjectType, PoolHandleType>& pool, HandleType 
 	pool.remove(handle);
 }
 
+template <typename ObjectType, typename HandleType>
+static u32 getUniqueId(const ResourcePool<ObjectType, HandleType>& pool, HandleType handle)
+{
+	return handle.valid() ? pool[handle].getId() : 0;
+}
+
 static DynamicArray<VkSurfaceFormatKHR> enumerateSurfaceFormats(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface)
 {
 	u32 count = 0;
@@ -7048,10 +7054,12 @@ void Gfx_SetScissorRect(GfxContext* rc, const GfxRect& rect)
 
 void Gfx_SetRenderPipeline(GfxContext* rc, GfxRenderPipelineArg h)
 {
-	if (rc->m_pending.renderPipeline == h)
+	const u32 id = getUniqueId<RenderPipelineVK, GfxRenderPipeline>(g_device->m_resources.renderPipelines, h);
+	if (rc->m_pending.pipelineId == id)
 	{
 		return;
 	}
+	rc->m_pending.pipelineId = id;
 	rc->m_pending.rayTracingPipeline = {};
 	rc->m_pending.computePipeline = {};
 	rc->m_pending.renderPipeline = h;
@@ -7064,10 +7072,12 @@ void Gfx_SetRenderPipeline(GfxContext* rc, GfxRenderPipelineArg h)
 
 void Gfx_SetComputePipeline(GfxContext* rc, GfxComputePipelineArg h)
 {
-	if (rc->m_pending.computePipeline == h)
+	const u32 id = getUniqueId<ComputePipelineVK, GfxComputePipeline>(g_device->m_resources.computePipelines, h);
+	if (rc->m_pending.pipelineId == id)
 	{
 		return;
 	}
+	rc->m_pending.pipelineId = id;
 	rc->m_pending.rayTracingPipeline = {};
 	rc->m_pending.renderPipeline = {};
 	rc->m_pending.computePipeline = h;
@@ -7078,11 +7088,13 @@ void Gfx_SetComputePipeline(GfxContext* rc, GfxComputePipelineArg h)
 
 void Gfx_SetIndexStream(GfxContext* rc, u32 offset, GfxFormat format, GfxBufferArg h)
 {
-	if (rc->m_pending.indexBuffer != h || rc->m_pending.indexBufferFormat != format ||
+	const u32 id = getUniqueId<BufferVK, GfxBuffer>(g_device->m_resources.buffers, h);
+	if (rc->m_pending.indexBufferId != id || rc->m_pending.indexBufferFormat != format ||
 	    rc->m_pending.indexBufferOffset != offset)
 	{
 		RUSH_ASSERT(format == GfxFormat_R16_Uint || format == GfxFormat_R32_Uint || format == GfxFormat_Unknown);
 		rc->m_pending.indexBuffer = h;
+		rc->m_pending.indexBufferId = id;
 		rc->m_pending.indexBufferOffset = offset;
 		rc->m_pending.indexBufferFormat = format;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_IndexBuffer;
@@ -7093,9 +7105,11 @@ void Gfx_SetVertexStream(GfxContext* rc, u32 idx, u32 offset, GfxBufferArg h)
 {
 	RUSH_ASSERT(idx < GfxContext::MaxVertexStreams);
 
-	if (rc->m_pending.vertexBuffer[idx] != h || rc->m_pending.vertexBufferOffsets[idx] != offset)
+	const u32 id = getUniqueId<BufferVK, GfxBuffer>(g_device->m_resources.buffers, h);
+	if (rc->m_pending.vertexBufferIds[idx] != id || rc->m_pending.vertexBufferOffsets[idx] != offset)
 	{
 		rc->m_pending.vertexBuffer[idx] = h;
+		rc->m_pending.vertexBufferIds[idx] = id;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_VertexBuffer;
 
 		if (h.valid())
@@ -7113,7 +7127,8 @@ void Gfx_SetStorageImage(GfxContext* rc, u32 idx, GfxTextureArg h)
 {
 	RUSH_ASSERT(idx < RUSH_COUNTOF(GfxContext::m_pending.storageImages));
 
-	if (rc->m_pending.storageImages[idx] != h)
+	const u32 id = getUniqueId<TextureVK, GfxTexture>(g_device->m_resources.textures, h);
+	if (rc->m_pending.storageImageIds[idx] != id)
 	{
 		if (h.valid())
 		{
@@ -7122,6 +7137,7 @@ void Gfx_SetStorageImage(GfxContext* rc, u32 idx, GfxTextureArg h)
 		}
 
 		rc->m_pending.storageImages[idx] = h;
+		rc->m_pending.storageImageIds[idx] = id;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_StorageImage;
 		rc->m_validStorageImageMask &= ~(1ull << idx);
 		rc->m_validTextureMask = 0; // texture entries use GENERAL layout if also bound as storage images
@@ -7132,9 +7148,11 @@ void Gfx_SetStorageBuffer(GfxContext* rc, u32 idx, GfxBufferArg h)
 {
 	RUSH_ASSERT(idx < RUSH_COUNTOF(GfxContext::m_pending.storageBuffers));
 
-	if (rc->m_pending.storageBuffers[idx] != h)
+	const u32 id = getUniqueId<BufferVK, GfxBuffer>(g_device->m_resources.buffers, h);
+	if (rc->m_pending.storageBufferIds[idx] != id)
 	{
 		rc->m_pending.storageBuffers[idx] = h;
+		rc->m_pending.storageBufferIds[idx] = id;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_StorageBuffer;
 	}
 }
@@ -7148,9 +7166,11 @@ void Gfx_SetTexture(GfxContext* rc, u32 idx, GfxTextureArg h)
 {
 	RUSH_ASSERT(idx < RUSH_COUNTOF(GfxContext::m_pending.textures));
 
-	if (rc->m_pending.textures[idx] != h)
+	const u32 id = getUniqueId<TextureVK, GfxTexture>(g_device->m_resources.textures, h);
+	if (rc->m_pending.textureIds[idx] != id)
 	{
 		rc->m_pending.textures[idx] = h;
+		rc->m_pending.textureIds[idx] = id;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_Texture;
 		rc->m_validTextureMask &= ~(1ull << idx);
 	}
@@ -7160,9 +7180,11 @@ void Gfx_SetSampler(GfxContext* rc, u32 idx, GfxSamplerArg h)
 {
 	RUSH_ASSERT(idx < RUSH_COUNTOF(GfxContext::m_pending.samplers));
 
-	if (rc->m_pending.samplers[idx] != h)
+	const u32 id = getUniqueId<SamplerVK, GfxSampler>(g_device->m_resources.samplers, h);
+	if (rc->m_pending.samplerIds[idx] != id)
 	{
 		rc->m_pending.samplers[idx] = h;
+		rc->m_pending.samplerIds[idx] = id;
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_Sampler;
 		rc->m_validSamplerMask &= ~(1ull << idx);
 	}
@@ -7173,11 +7195,13 @@ void Gfx_SetConstantBuffer(GfxContext* rc, u32 index, GfxBufferArg h, size_t off
 	RUSH_ASSERT(index < GfxContext::MaxConstantBuffers);
 	RUSH_ASSERT(index < RUSH_COUNTOF(GfxContext::m_pending.constantBuffers));
 
-	if (rc->m_pending.constantBuffers[index] != h)
+	const u32 id = getUniqueId<BufferVK, GfxBuffer>(g_device->m_resources.buffers, h);
+	if (rc->m_pending.constantBufferIds[index] != id)
 	{
 		rc->m_dirtyState |= GfxContext::DirtyStateFlag_ConstantBuffer | GfxContext::DirtyStateFlag_ConstantBufferOffset;
 		rc->m_pending.constantBufferOffsets[index] = u32(offset);
 		rc->m_pending.constantBuffers[index]       = h;
+		rc->m_pending.constantBufferIds[index]     = id;
 	}
 	else if (rc->m_pending.constantBufferOffsets[index] != offset)
 	{
@@ -8319,9 +8343,11 @@ void RayTracingPipelineVK::destroy()
 void Gfx_SetAccelerationStructure(GfxContext* ctx, u32 idx, GfxAccelerationStructureArg h)
 {
 	RUSH_ASSERT_MSG(idx == 0, "Only one acceleration structure is supported in the default descriptor set");
-	if (ctx->m_pending.accelerationStructure != h)
+	const u32 id = getUniqueId<AccelerationStructureVK, GfxAccelerationStructure>(g_device->m_resources.accelerationStructures, h);
+	if (ctx->m_pending.accelerationStructureId != id)
 	{
 		ctx->m_pending.accelerationStructure = h;
+		ctx->m_pending.accelerationStructureId = id;
 		ctx->m_dirtyState |= GfxContext::DirtyStateFlag_AccelerationStructure;
 	}
 }
@@ -8329,8 +8355,10 @@ void Gfx_SetAccelerationStructure(GfxContext* ctx, u32 idx, GfxAccelerationStruc
 void Gfx_TraceRays(GfxContext* ctx, GfxRayTracingPipelineArg pipelineHandle,
     GfxBufferArg hitGroups, u32 width, u32 height, u32 depth)
 {
-	if (ctx->m_pending.rayTracingPipeline != pipelineHandle)
+	const u32 id = getUniqueId<RayTracingPipelineVK, GfxRayTracingPipeline>(g_device->m_resources.rayTracingPipelines, pipelineHandle);
+	if (ctx->m_pending.pipelineId != id)
 	{
+		ctx->m_pending.pipelineId = id;
 		ctx->m_pending.renderPipeline = {};
 		ctx->m_pending.computePipeline = {};
 		ctx->m_pending.rayTracingPipeline = pipelineHandle;

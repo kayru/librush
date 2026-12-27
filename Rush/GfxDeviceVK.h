@@ -856,6 +856,17 @@ public:
 		u32                      indexBufferOffset                         = 0;
 		GfxFormat                indexBufferFormat                         = GfxFormat_Unknown;
 		GfxDescriptorSet         descriptorSets[MaxDescriptorSets]         = {};
+
+		// Unique IDs of the resources above: a handle can be reused while it is still bound here
+		u32 pipelineId                            = 0;
+		u32 vertexBufferIds[MaxVertexStreams]     = {};
+		u32 indexBufferId                         = 0;
+		u32 constantBufferIds[MaxConstantBuffers] = {};
+		u32 textureIds[MaxTextures]               = {};
+		u32 samplerIds[MaxTextures]               = {};
+		u32 storageImageIds[MaxStorageImages]     = {};
+		u32 storageBufferIds[MaxStorageBuffers]   = {};
+		u32 accelerationStructureId               = 0;
 	} m_pending;
 
 	VkPipeline m_activePipeline = VK_NULL_HANDLE;

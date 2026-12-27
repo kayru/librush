@@ -59,7 +59,13 @@ public:
 		if (h.valid())
 		{
 			std::lock_guard lock(m_mutex);
-			m_empty.push_back(h.index());
+			IndexType& slot = m_recent[m_removed % ReuseDelay];
+			if (m_removed >= ReuseDelay)
+			{
+				m_empty.push_back(slot);
+			}
+			slot = h.index();
+			++m_removed;
 		}
 	}
 
@@ -72,6 +78,7 @@ public:
 		}
 
 		m_size = 0;
+		m_removed = 0;
 		m_empty.clear();
 	}
 
@@ -80,10 +87,13 @@ public:
 
 private:
 	static constexpr u32 ChunkSize = 64;
+	static constexpr u32 ReuseDelay = 1024; // a stale handle must not alias the next resource created
 
 	T*                      m_chunks[(std::numeric_limits<IndexType>::max() + 1) / ChunkSize] = {};
 	std::mutex              m_mutex;
 	u32                     m_size = 0;
+	u64                     m_removed = 0;
+	IndexType               m_recent[ReuseDelay] = {};
 	DynamicArray<IndexType> m_empty;
 };
 }
