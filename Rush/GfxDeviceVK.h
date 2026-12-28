@@ -18,6 +18,7 @@
 #include "UtilRangeAllocator.h"
 #include "UtilString.h"
 
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -93,6 +94,15 @@ struct RenderPipelineVK : PipelineBaseVK
 	VkPipeline pipeline = VK_NULL_HANDLE;
 
 	u32 vertexStreamCount = 0;
+
+	void destroy();
+};
+
+struct PipelineArchiveVK : GfxResourceBase
+{
+	String path;
+	std::unordered_map<std::string, DynamicArray<u8>> pipelines; // by pipeline key
+	bool dirty = false;
 
 	void destroy();
 };
@@ -477,6 +487,7 @@ public:
 
 	std::unordered_map<FrameBufferKey, VkFramebuffer, FrameBufferKey::Hash> m_frameBuffers;
 
+	std::mutex m_pipelineArchiveMutex;
 	std::mutex m_pipelineObjectMutex;
 	std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKey::Hash>    m_renderPasses;
 	std::unordered_map<DescriptorSetLayoutKey, VkDescriptorSetLayout, DescriptorSetLayoutKey::Hash> m_descriptorSetLayouts;
@@ -541,6 +552,7 @@ public:
 		ResourcePool<RayTracingPipelineVK, GfxRayTracingPipeline>       rayTracingPipelines;
 		ResourcePool<AccelerationStructureVK, GfxAccelerationStructure> accelerationStructures;
 		ResourcePool<QueryPoolVK, GfxQueryPool>                         queryPools;
+		ResourcePool<PipelineArchiveVK, GfxPipelineArchive>             pipelineArchives;
 	};
 
 	Resources m_resources;
@@ -699,6 +711,7 @@ public:
 		bool KHR_buffer_device_address            = false;
 		bool KHR_deferred_host_operations         = false;
 		bool KHR_maintenance1                     = false;
+		bool KHR_pipeline_binary                  = false;
 		bool KHR_pipeline_library                 = false;
 		bool KHR_ray_tracing                      = false;
 		bool KHR_ray_query                        = false;

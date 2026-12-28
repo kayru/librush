@@ -109,7 +109,8 @@ struct Mat4;
 	X(GfxRenderPipelineDesc, GfxRenderPipeline, renderPipelines) \
 	X(GfxComputePipelineDesc, GfxComputePipeline, computePipelines) \
 	X(GfxDescriptorSetDesc, GfxDescriptorSet, descriptorSets) \
-	X(GfxQueryPoolDesc, GfxQueryPool, queryPools)
+	X(GfxQueryPoolDesc, GfxQueryPool, queryPools) \
+	X(GfxPipelineArchiveDesc, GfxPipelineArchive, pipelineArchives)
 
 #define RUSH_GFX_RESOURCE_DECL(descType, handleType, memberName) struct descType;
 RUSH_GFX_RESOURCE_LIST(RUSH_GFX_RESOURCE_DECL)
@@ -937,6 +938,8 @@ struct GfxRenderPipelineDesc
 
 	GfxRenderTargetDesc renderTarget;
 
+	GfxPipelineArchive archive; // optional
+
 	void setBlendState(const GfxBlendStateDesc& state)
 	{
 		for (auto& b : blend)
@@ -956,6 +959,8 @@ struct GfxComputePipelineDesc
 	const GfxSpecializationConstant* specializationConstants     = nullptr;
 	const void*                      specializationData          = nullptr;
 	u32                              specializationDataSize      = 0;
+
+	GfxPipelineArchive archive; // optional
 };
 
 struct GfxTextureDesc

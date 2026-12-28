@@ -5,10 +5,12 @@
 #include "UtilLog.h"
 #include "UtilString.h"
 #include "Window.h"
+#include "UtilFile.h"
 #include "UtilImage.h"
 
 #include <algorithm>
 #include <bit>
+#include <string>
 #include <variant>
 
 #if defined(RUSH_PLATFORM_WINDOWS)
@@ -52,6 +54,14 @@ static PFN_vkCreateMetalSurfaceEXT              vkCreateMetalSurfaceEXT         
 // static PFN_vkGetMoltenVKConfigurationMVK        vkGetMoltenVKConfigurationMVK       = VK_NULL_HANDLE;
 // static PFN_vkSetMoltenVKConfigurationMVK        vkSetMoltenVKConfigurationMVK       = VK_NULL_HANDLE;
 // static PFN_vkGetPhysicalDeviceMetalFeaturesMVK  vkGetPhysicalDeviceMetalFeaturesMVK = VK_NULL_HANDLE;
+#endif
+
+#if defined(_WIN32) && defined(_M_X64)
+#define RUSH_PIPELINE_KEY_WRAPPER 1
+extern "C" VkResult GetPipelineKeyKHR(VkDevice device, const VkPipelineCreateInfoKHR* info, VkPipelineBinaryKeyKHR* key,
+    PFN_vkGetPipelineKeyKHR function); // GfxDeviceVKWin64.asm
+#else
+#define RUSH_PIPELINE_KEY_WRAPPER 0
 #endif
 
 #define V(x)                                                                                                           \
@@ -919,11 +929,30 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 	subgroupProperties.pNext                              = physicalDeviceProps2Next;
 	physicalDeviceProps2Next                              = &subgroupProperties;
 
+	VkPhysicalDevicePipelineBinaryPropertiesKHR pipelineBinaryProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR};
+	VkPhysicalDeviceDriverProperties driverProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+	const bool pipelineBinary = vulkan13
+		&& isExtensionSupported(enumeratedDeviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+		&& isExtensionSupported(enumeratedDeviceExtensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+	if (pipelineBinary)
+	{
+		driverProperties.pNext         = physicalDeviceProps2Next;
+		pipelineBinaryProperties.pNext = &driverProperties;
+		physicalDeviceProps2Next       = &pipelineBinaryProperties;
+	}
+
 	if (vkGetPhysicalDeviceProperties2KHR)
 	{
 		m_physicalDeviceProps2.pNext = physicalDeviceProps2Next;
 		vkGetPhysicalDeviceProperties2KHR(m_physicalDevice, &m_physicalDeviceProps2);
 	}
+
+	// Validation layers up to 1.4.370 give graphics pipelines with different blend or depth states the same key
+	m_supportedExtensions.KHR_pipeline_binary = pipelineBinary && !cfg.debug
+		&& (RUSH_PIPELINE_KEY_WRAPPER || driverProperties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+		&& !pipelineBinaryProperties.pipelineBinaryPrefersInternalCache
+		&& enableDeviceExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+		&& enableDeviceExtension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
 
 	if (!m_supportedExtensions.KHR_maintenance1)
 	{
@@ -990,6 +1019,17 @@ GfxDevice::GfxDevice(Window* window, const GfxConfig& cfg)
 		m_presentTimingFeatures.presentAtAbsoluteTime = VK_FALSE;
 		m_presentTimingFeatures.pNext   = m_physicalDeviceFeatures2.pNext;
 		m_physicalDeviceFeatures2.pNext = &m_presentTimingFeatures;
+	}
+
+	VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+	VkPhysicalDevicePipelineBinaryFeaturesKHR pipelineBinaryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+	if (m_supportedExtensions.KHR_pipeline_binary)
+	{
+		maintenance5Features.maintenance5       = VK_TRUE;
+		maintenance5Features.pNext              = &pipelineBinaryFeatures;
+		pipelineBinaryFeatures.pipelineBinaries = VK_TRUE;
+		pipelineBinaryFeatures.pNext            = m_physicalDeviceFeatures2.pNext;
+		m_physicalDeviceFeatures2.pNext         = &maintenance5Features;
 	}
 
 	VkDeviceCreateInfo deviceCreateInfo      = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -1366,6 +1406,7 @@ GfxDevice::~GfxDevice()
 
 	// Release everything
 
+	m_resources.pipelineArchives.reset();
 	m_resources.queryPools.reset();
 	m_resources.accelerationStructures.reset();
 	m_resources.rayTracingPipelines.reset();
@@ -5649,6 +5690,269 @@ static VkPipelineLayout createPipelineLayoutForBindings(
 	return pipelineLayout;
 }
 
+// pipeline archive
+
+struct PipelineArchiveHeader
+{
+	static constexpr u32 Magic = 0x41504C47;
+
+	u32 magic   = Magic;
+	u32 version = 1;
+	u64 size    = 0; // of the pipelines after the header
+	u64 hash    = 0;
+	u8  globalKey[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
+
+	bool operator==(const PipelineArchiveHeader&) const = default;
+};
+
+struct ArchivedPipelineHeader
+{
+	u32 keySize  = 0;
+	u32 dataSize = 0;
+};
+
+struct ArchivedBinaryHeader
+{
+	u32 dataSize = 0;
+	u32 keySize  = 0;
+	u8  key[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
+};
+
+static void appendBytes(DynamicArray<u8>& output, const void* data, size_t size)
+{
+	output.append(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
+}
+
+static PipelineArchiveHeader makePipelineArchiveHeader(const DynamicArray<u8>& pipelines)
+{
+	PipelineArchiveHeader header;
+	header.size = pipelines.size();
+	header.hash = hashFnv1a64(pipelines.data(), pipelines.size());
+	VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+#if RUSH_PIPELINE_KEY_WRAPPER
+	V(GetPipelineKeyKHR(g_vulkanDevice, nullptr, &key, vkGetPipelineKeyKHR));
+#else
+	V(vkGetPipelineKeyKHR(g_vulkanDevice, nullptr, &key));
+#endif
+	memcpy(header.globalKey, key.key, key.keySize);
+	return header;
+}
+
+GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path)
+{
+	if (!g_device->m_supportedExtensions.KHR_pipeline_binary)
+	{
+		return {};
+	}
+
+	PipelineArchiveVK result;
+	result.path = path;
+
+	FileIn file(path);
+	PipelineArchiveHeader header;
+	if (file.valid() && file.readT(header) == sizeof(header) && header.size == file.length() - sizeof(header))
+	{
+		DynamicArray<u8> data(header.size);
+		if (file.read(data.data(), data.size()) == data.size() && header == makePipelineArchiveHeader(data))
+		{
+			for (size_t pos = 0; pos != data.size();)
+			{
+				ArchivedPipelineHeader pipeline;
+				memcpy(&pipeline, &data[pos], sizeof(pipeline));
+				const u8* key    = data.data() + pos + sizeof(pipeline);
+				const u8* binary = key + pipeline.keySize;
+				result.pipelines[std::string(reinterpret_cast<const char*>(key), pipeline.keySize)].append(binary, binary + pipeline.dataSize);
+				pos += sizeof(pipeline) + pipeline.keySize + pipeline.dataSize;
+			}
+		}
+	}
+
+	return retainResource(g_device->m_resources.pipelineArchives, result);
+}
+
+bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
+{
+	if (!h.valid())
+	{
+		return false;
+	}
+
+	PipelineArchiveVK& archive = g_device->m_resources.pipelineArchives[h];
+	DynamicArray<u8>   data;
+	{
+		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
+		if (!archive.dirty)
+		{
+			return true;
+		}
+
+		for (const auto& [key, binaries] : archive.pipelines)
+		{
+			const ArchivedPipelineHeader pipeline = {u32(key.size()), u32(binaries.size())};
+			appendBytes(data, &pipeline, sizeof(pipeline));
+			appendBytes(data, key.data(), key.size());
+			appendBytes(data, binaries.data(), binaries.size());
+		}
+
+		archive.dirty = false;
+	}
+
+	FileOut file(archive.path.c_str());
+	if (!file.valid())
+	{
+		return false;
+	}
+
+	file.writeT(makePipelineArchiveHeader(data));
+	file.write(data.data(), data.size());
+	return true;
+}
+
+void PipelineArchiveVK::destroy()
+{
+	RUSH_ASSERT(m_refs == 0);
+
+	pipelines.clear();
+}
+
+static DynamicArray<u8> capturePipelineBinaries(VkPipeline pipeline)
+{
+	VkPipelineBinaryCreateInfoKHR createInfo = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+	createInfo.pipeline                      = pipeline;
+	VkPipelineBinaryHandlesInfoKHR handles   = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+	V(vkCreatePipelineBinariesKHR(g_vulkanDevice, &createInfo, g_allocationCallbacks, &handles));
+	DynamicArray<VkPipelineBinaryKHR> binaries(handles.pipelineBinaryCount);
+	handles.pPipelineBinaries = binaries.data();
+	const bool created        = vkCreatePipelineBinariesKHR(g_vulkanDevice, &createInfo, g_allocationCallbacks, &handles) == VK_SUCCESS;
+
+	DynamicArray<u8> result;
+	for (VkPipelineBinaryKHR binary : binaries)
+	{
+		if (created)
+		{
+			VkPipelineBinaryDataInfoKHR dataInfo = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR};
+			dataInfo.pipelineBinary              = binary;
+			VkPipelineBinaryKeyKHR key           = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+			size_t                 size          = 0;
+			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &key, &size, nullptr));
+			DynamicArray<u8> data(size);
+			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &key, &size, data.data()));
+
+			ArchivedBinaryHeader header = {u32(size), key.keySize};
+			memcpy(header.key, key.key, key.keySize);
+			appendBytes(result, &header, sizeof(header));
+			appendBytes(result, data.data(), size);
+		}
+
+		vkDestroyPipelineBinaryKHR(g_vulkanDevice, binary, g_allocationCallbacks);
+	}
+
+	VkReleaseCapturedPipelineDataInfoKHR releaseInfo = {VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR};
+	releaseInfo.pipeline                             = pipeline;
+	V(vkReleaseCapturedPipelineDataKHR(g_vulkanDevice, &releaseInfo, g_allocationCallbacks));
+
+	return result;
+}
+
+template <typename CreateInfo, typename CreateFunction>
+static VkPipeline createPipelineFromBinaries(CreateInfo info, const DynamicArray<u8>& data, CreateFunction create)
+{
+	DynamicArray<VkPipelineBinaryKeyKHR>  keys;
+	DynamicArray<VkPipelineBinaryDataKHR> datas;
+	for (size_t pos = 0; pos != data.size();)
+	{
+		ArchivedBinaryHeader header;
+		memcpy(&header, &data[pos], sizeof(header));
+		VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+		key.keySize                = header.keySize;
+		memcpy(key.key, header.key, header.keySize);
+		keys.push_back(key);
+		datas.push_back({header.dataSize, const_cast<u8*>(data.data() + pos + sizeof(header))});
+		pos += sizeof(header) + header.dataSize;
+	}
+
+	const VkPipelineBinaryKeysAndDataKHR keysAndData = {u32(keys.size()), keys.data(), datas.data()};
+	VkPipelineBinaryCreateInfoKHR binaryCreateInfo   = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+	binaryCreateInfo.pKeysAndDataInfo                = &keysAndData;
+
+	DynamicArray<VkPipelineBinaryKHR> binaries(keys.size());
+	VkPipelineBinaryHandlesInfoKHR    handles = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+	handles.pipelineBinaryCount               = u32(binaries.size());
+	handles.pPipelineBinaries                 = binaries.data();
+
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	if (vkCreatePipelineBinariesKHR(g_vulkanDevice, &binaryCreateInfo, g_allocationCallbacks, &handles) == VK_SUCCESS)
+	{
+		VkPipelineBinaryInfoKHR binaryInfo = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, info.pNext};
+		binaryInfo.binaryCount             = handles.pipelineBinaryCount;
+		binaryInfo.pPipelineBinaries       = handles.pPipelineBinaries;
+		info.pNext                         = &binaryInfo;
+		if (create(g_vulkanDevice, VK_NULL_HANDLE, 1, &info, g_allocationCallbacks, &pipeline) != VK_SUCCESS)
+		{
+			pipeline = VK_NULL_HANDLE;
+		}
+	}
+
+	for (VkPipelineBinaryKHR binary : binaries)
+	{
+		vkDestroyPipelineBinaryKHR(g_vulkanDevice, binary, g_allocationCallbacks);
+	}
+
+	return pipeline;
+}
+
+template <typename CreateInfo, typename CreateFunction>
+static VkPipeline createPipeline(CreateInfo& info, GfxPipelineArchive h, CreateFunction create)
+{
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	if (!h.valid())
+	{
+		V(create(g_vulkanDevice, g_device->m_pipelineCache, 1, &info, g_allocationCallbacks, &pipeline));
+		return pipeline;
+	}
+
+	PipelineArchiveVK& archive = g_device->m_resources.pipelineArchives[h];
+
+	const VkPipelineCreateInfoKHR keyInfo     = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &info};
+	VkPipelineBinaryKeyKHR        pipelineKey = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+	V(vkGetPipelineKeyKHR(g_vulkanDevice, &keyInfo, &pipelineKey));
+	const std::string key(reinterpret_cast<const char*>(pipelineKey.key), pipelineKey.keySize);
+
+	DynamicArray<u8> binaries;
+	{
+		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
+		if (auto it = archive.pipelines.find(key); it != archive.pipelines.end())
+		{
+			binaries = it->second;
+		}
+	}
+
+	if (!binaries.empty())
+	{
+		pipeline = createPipelineFromBinaries(info, binaries, create);
+		if (pipeline != VK_NULL_HANDLE)
+		{
+			return pipeline;
+		}
+	}
+
+	VkPipelineCreateFlags2CreateInfoKHR flags = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, info.pNext};
+	flags.flags                               = info.flags | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+	info.pNext                                = &flags;
+	V(create(g_vulkanDevice, VK_NULL_HANDLE, 1, &info, g_allocationCallbacks, &pipeline));
+	info.pNext = flags.pNext;
+
+	binaries = capturePipelineBinaries(pipeline);
+	if (!binaries.empty())
+	{
+		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
+		archive.pipelines[key] = std::move(binaries);
+		archive.dirty          = true;
+	}
+
+	return pipeline;
+}
+
 // render pipeline
 
 GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc)
@@ -5948,7 +6252,7 @@ GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& 
 
 	// Create pipeline
 
-	V(vkCreateGraphicsPipelines(g_vulkanDevice, g_device->m_pipelineCache, 1, &createInfo, g_allocationCallbacks, &res.pipeline));
+	res.pipeline = createPipeline(createInfo, desc.archive, vkCreateGraphicsPipelines);
 	RUSH_ASSERT(res.pipeline);
 
 	// Cleanup temporaries
@@ -6008,7 +6312,7 @@ GfxOwn<GfxComputePipeline> Gfx_CreateComputePipeline(const GfxComputePipelineDes
 	createInfo.stage  = stageInfo;
 	createInfo.layout = res.pipelineLayout;
 
-	V(vkCreateComputePipelines(g_vulkanDevice, g_device->m_pipelineCache, 1, &createInfo, g_allocationCallbacks, &res.pipeline));
+	res.pipeline = createPipeline(createInfo, desc.archive, vkCreateComputePipelines);
 	RUSH_ASSERT(res.pipeline);
 
 	destroySpecializationInfo(specializationInfo);

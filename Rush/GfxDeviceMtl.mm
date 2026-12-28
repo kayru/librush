@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mach/mach_time.h>
 
@@ -1634,6 +1635,117 @@ static void initBindingOffsets(const GfxShaderBindingDesc& bindings, u32& consta
 	defaultDescriptorSet.argBufferFromUploadRing = true;
 }
 
+static id<MTLBinaryArchive> openBinaryArchive(NSString* path)
+{
+	MTLBinaryArchiveDescriptor* descriptor = [[MTLBinaryArchiveDescriptor new] autorelease];
+	descriptor.url = path ? [NSURL fileURLWithPath:path] : nil;
+	return [g_metalDevice newBinaryArchiveWithDescriptor:descriptor error:nil];
+}
+
+GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path)
+{
+	@autoreleasepool
+	{
+		PipelineArchiveMTL result;
+		result.uniqueId = g_device->generateId();
+		result.path = path;
+		result.added = [NSMutableArray new];
+		NSString* file = [NSString stringWithUTF8String:path];
+		if ([[NSFileManager defaultManager] fileExistsAtPath:file])
+		{
+			result.loaded = openBinaryArchive(file);
+		}
+
+		return GfxDevice::makeOwn(retainResource(g_device->m_resources.pipelineArchives, result));
+	}
+}
+
+bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
+{
+	if (!h.valid())
+	{
+		return false;
+	}
+
+	@autoreleasepool
+	{
+		PipelineArchiveMTL& archive = g_device->m_resources.pipelineArchives[h];
+		NSArray* added = nil;
+		{
+			std::lock_guard<std::mutex> lock(g_device->m_pipelineArchiveMutex);
+			added = [[archive.added copy] autorelease];
+			[archive.added removeAllObjects];
+		}
+
+		if (added.count == 0)
+		{
+			return true;
+		}
+
+		NSString* path = [NSString stringWithUTF8String:archive.path.c_str()];
+		id<MTLBinaryArchive> output = [[NSFileManager defaultManager] fileExistsAtPath:path] ? openBinaryArchive(path) : nil;
+		if (!output)
+		{
+			output = openBinaryArchive(nil);
+		}
+
+		[output autorelease];
+		for (id descriptor in added)
+		{
+			if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]])
+			{
+				[output addRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
+			}
+			else
+			{
+				[output addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
+			}
+		}
+
+		NSString* temporary = [path stringByAppendingString:@".tmp"];
+		return [output serializeToURL:[NSURL fileURLWithPath:temporary] error:nil]
+			&& rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+	}
+}
+
+void PipelineArchiveMTL::destroy()
+{
+	[loaded release];
+	[added release];
+	loaded = nil;
+	added = nil;
+}
+
+template <typename Descriptor, typename CreateFunction>
+static auto createPipelineState(GfxPipelineArchive h, Descriptor* descriptor, CreateFunction create)
+{
+	if (!h.valid())
+	{
+		return create(MTLPipelineOptionNone);
+	}
+
+	PipelineArchiveMTL& archive = g_device->m_resources.pipelineArchives[h];
+	if (archive.loaded)
+	{
+		descriptor.binaryArchives = @[archive.loaded];
+		if (auto state = create(MTLPipelineOptionFailOnBinaryArchiveMiss))
+		{
+			return state;
+		}
+
+		descriptor.binaryArchives = nil;
+	}
+
+	auto state = create(MTLPipelineOptionNone);
+	if (state)
+	{
+		std::lock_guard<std::mutex> lock(g_device->m_pipelineArchiveMutex);
+		[archive.added addObject:descriptor];
+	}
+
+	return state;
+}
+
 GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc)
 {
 	@autoreleasepool
@@ -1711,7 +1823,12 @@ GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& 
 		}
 
 		NSError* error = nullptr;
-		result.renderPipeline = [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
+		// One vertex-only pipeline is reported to make serializeToURL fail for the whole archive
+		result.renderPipeline = createPipelineState(desc.ps.valid() ? desc.archive : GfxPipelineArchive(), pipelineDescriptor,
+			[&](MTLPipelineOption options)
+			{
+				return [g_metalDevice newRenderPipelineStateWithDescriptor:pipelineDescriptor options:options reflection:nil error:&error];
+			});
 		[pipelineDescriptor release];
 		if (!result.renderPipeline)
 		{
@@ -1748,7 +1865,12 @@ GfxOwn<GfxComputePipeline> Gfx_CreateComputePipeline(const GfxComputePipelineDes
 
 		id<MTLFunction> computeShader = g_device->m_resources.shaders[desc.cs].function;
 		NSError* error = nullptr;
-		result.computePipeline = [g_metalDevice newComputePipelineStateWithFunction:computeShader error:&error];
+		MTLComputePipelineDescriptor* pipelineDescriptor = [[MTLComputePipelineDescriptor new] autorelease];
+		pipelineDescriptor.computeFunction = computeShader;
+		result.computePipeline = createPipelineState(desc.archive, pipelineDescriptor, [&](MTLPipelineOption options)
+		{
+			return [g_metalDevice newComputePipelineStateWithDescriptor:pipelineDescriptor options:options reflection:nil error:&error];
+		});
 		if (!result.computePipeline)
 		{
 			Log::error("Failed to create compute pipeline state: %s",

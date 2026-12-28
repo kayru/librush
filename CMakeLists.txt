@@ -194,6 +194,10 @@ if (${RUSH_RENDER_API} MATCHES "VK")
 		External/Volk/volk.c
 		External/Volk/volk.h
 	)
+	if (MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+		enable_language(ASM_MASM)
+		target_sources(Rush PRIVATE Rush/GfxDeviceVKWin64.asm)
+	endif()
 endif()
 
 if (${RUSH_RENDER_API} MATCHES "MTL")
@@ -235,11 +239,11 @@ if (MSVC)
 		Rush/Rush.natvis
 	)
 	target_compile_options(Rush PRIVATE
-		-W4
-		-WX
-		-wd4201 # nonstandard extension used: nameless struct/union
-		-wd4100 # unreferenced formal parameter
-		-wd4505 # unreferenced local function has been removed
+		$<$<COMPILE_LANGUAGE:C,CXX>:-W4>
+		$<$<COMPILE_LANGUAGE:C,CXX>:-WX>
+		$<$<COMPILE_LANGUAGE:C,CXX>:-wd4201> # nonstandard extension used: nameless struct/union
+		$<$<COMPILE_LANGUAGE:C,CXX>:-wd4100> # unreferenced formal parameter
+		$<$<COMPILE_LANGUAGE:C,CXX>:-wd4505> # unreferenced local function has been removed
 	)
 	# target_compile_options(Rush PRIVATE )
 	#-WX -w4201 -w4100 -wd4514

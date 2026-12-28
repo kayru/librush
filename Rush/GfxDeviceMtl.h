@@ -188,6 +188,15 @@ struct SamplerMTL : GfxRefCount
 	void destroy();
 };
 
+struct PipelineArchiveMTL : GfxRefCount
+{
+	u32 uniqueId = 0;
+	String path;
+	id<MTLBinaryArchive> loaded = nil;
+	NSMutableArray* added = nil; // descriptors of the pipelines not in the file
+	void destroy();
+};
+
 class GfxDevice : public GfxRefCount
 {
 public:
@@ -227,9 +236,11 @@ public:
 		ResourcePool<SamplerMTL, GfxSampler> samplers;
 		ResourcePool<DescriptorSetMTL, GfxDescriptorSet> descriptorSets;
 		ResourcePool<QueryPoolMTL, GfxQueryPool> queryPools;
+		ResourcePool<PipelineArchiveMTL, GfxPipelineArchive> pipelineArchives;
 	};
 
 	Resources m_resources;
+	std::mutex m_pipelineArchiveMutex;
 
 	template <typename HandleType>
 	static GfxOwn<HandleType> makeOwn(HandleType h) { return GfxOwn<HandleType>(h); }
