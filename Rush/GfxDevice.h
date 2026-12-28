@@ -365,14 +365,15 @@ GfxOwn<GfxComputeShader>     Gfx_CreateComputeShader(const GfxShaderSource& code
 GfxOwn<GfxMeshShader>        Gfx_CreateMeshShader(const GfxShaderSource& code);
 GfxOwn<GfxRenderPipeline>    Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc);
 GfxOwn<GfxComputePipeline>   Gfx_CreateComputePipeline(const GfxComputePipelineDesc& desc);
-GfxOwn<GfxPipelineArchive>   Gfx_CreatePipelineArchive(const char* path);
+GfxOwn<GfxPipelineArchive>   Gfx_CreatePipelineArchive(ArrayView<const u8> data = {});
 GfxOwn<GfxTexture>           Gfx_CreateTexture(const GfxTextureDesc& tex, const GfxTextureData* data = nullptr, u32 count = 0, const void* texels = nullptr);
 GfxOwn<GfxSampler>           Gfx_CreateSamplerState(const GfxSamplerDesc& desc);
 GfxOwn<GfxBuffer>            Gfx_CreateBuffer(const GfxBufferDesc& desc, const void* data = nullptr);
 
-// An archive keeps compiled pipelines in a file. It starts empty when the file is missing, damaged or from another
-// driver, and is invalid when not supported. Saves run on any thread, one at a time.
-bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h);
+// A pipeline archive holds compiled pipelines, for the application to store. Created from the unmodified data of an
+// earlier one, or empty when that came from another driver. Invalid when not supported.
+// The data is of all its pipelines, and empty when none were added since the last call. One call at a time, on any thread.
+DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h);
 
 #ifdef RUSH_RENDER_SUPPORT_QUERY
 GfxOwn<GfxQueryPool> Gfx_CreateQueryPool(const GfxQueryPoolDesc& desc);
@@ -684,8 +685,8 @@ inline GfxOwn<GfxGeometryShader> Gfx_CreateGeometryShader(const GfxShaderSource&
 inline GfxOwn<GfxComputeShader> Gfx_CreateComputeShader(const GfxShaderSource& code) { return {}; }
 inline GfxOwn<GfxRenderPipeline> Gfx_CreateRenderPipeline(const GfxRenderPipelineDesc& desc) { return {}; }
 inline GfxOwn<GfxComputePipeline> Gfx_CreateComputePipeline(const GfxComputePipelineDesc& desc) { return {}; }
-inline GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path) { return {}; }
-inline bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h) { return false; }
+inline GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data) { return {}; }
+inline DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h) { return {}; }
 inline GfxOwn<GfxTexture> Gfx_CreateTexture(const GfxTextureDesc& tex, const GfxTextureData* data, u32 count, const void* texels) { return {}; }
 inline GfxOwn<GfxSampler> Gfx_CreateSamplerState(const GfxSamplerDesc& desc) { return {}; }
 inline GfxOwn<GfxBuffer> Gfx_CreateBuffer(const GfxBufferDesc& desc, const void* data) { return {}; }

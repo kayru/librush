@@ -7,7 +7,6 @@
 
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <mach/mach_time.h>
 
@@ -1635,36 +1634,94 @@ static void initBindingOffsets(const GfxShaderBindingDesc& bindings, u32& consta
 	defaultDescriptorSet.argBufferFromUploadRing = true;
 }
 
-static id<MTLBinaryArchive> openBinaryArchive(NSString* path)
+static id<MTLBinaryArchive> openBinaryArchive(NSURL* file)
 {
 	MTLBinaryArchiveDescriptor* descriptor = [[MTLBinaryArchiveDescriptor new] autorelease];
-	descriptor.url = path ? [NSURL fileURLWithPath:path] : nil;
-	return [g_metalDevice newBinaryArchiveWithDescriptor:descriptor error:nil];
+	descriptor.url = file;
+	NSError* error = nil;
+	id<MTLBinaryArchive> result = [[g_metalDevice newBinaryArchiveWithDescriptor:descriptor error:&error] autorelease];
+	if (!result)
+	{
+		RUSH_LOG_WARNING("Failed to open pipeline archive: %s", error ? error.localizedDescription.UTF8String : "unknown error");
+	}
+
+	return result;
 }
 
-GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path)
+static NSURL* temporaryFile()
+{
+	return [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString]];
+}
+
+static NSData* serializePipelines(NSArray* descriptors)
+{
+	id<MTLBinaryArchive> archive = openBinaryArchive(nil);
+	for (id descriptor in descriptors)
+	{
+		NSError* error = nil;
+		const bool added = [descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]
+			? [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&error]
+			: [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&error];
+		if (!added)
+		{
+			RUSH_LOG_WARNING("Failed to archive pipeline: %s", error ? error.localizedDescription.UTF8String : "unknown error");
+		}
+	}
+
+	// A failed save without an error pointer crashes in Metal
+	NSURL* file = temporaryFile();
+	NSError* error = nil;
+	NSData* result = nil;
+	if ([archive serializeToURL:file error:&error])
+	{
+		result = [NSData dataWithContentsOfURL:file];
+	}
+	else
+	{
+		RUSH_LOG_WARNING("Failed to save pipeline archive: %s", error ? error.localizedDescription.UTF8String : "unknown error");
+	}
+
+	[[NSFileManager defaultManager] removeItemAtURL:file error:nil];
+	return result;
+}
+
+GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data)
 {
 	@autoreleasepool
 	{
 		PipelineArchiveMTL result;
 		result.uniqueId = g_device->generateId();
-		result.path = path;
+		result.files = [NSMutableArray new];
+		result.loaded = [NSMutableArray new];
 		result.added = [NSMutableArray new];
-		NSString* file = [NSString stringWithUTF8String:path];
-		if ([[NSFileManager defaultManager] fileExistsAtPath:file])
+		for (size_t pos = 0; pos != data.size();)
 		{
-			result.loaded = openBinaryArchive(file);
+			u64 size = 0;
+			memcpy(&size, &data[pos], sizeof(size));
+			const u8* begin = data.data() + pos;
+			const u8* end = begin + sizeof(size) + size;
+			NSURL* file = temporaryFile();
+			[[NSData dataWithBytes:begin + sizeof(size) length:size] writeToURL:file atomically:NO];
+			[result.files addObject:file];
+			if (id<MTLBinaryArchive> archive = openBinaryArchive(file))
+			{
+				[result.loaded addObject:archive];
+				result.data.append(begin, end);
+			}
+
+			pos += sizeof(size) + size;
 		}
 
 		return GfxDevice::makeOwn(retainResource(g_device->m_resources.pipelineArchives, result));
 	}
 }
 
-bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
+DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
 {
+	DynamicArray<u8> result;
 	if (!h.valid())
 	{
-		return false;
+		return result;
 	}
 
 	@autoreleasepool
@@ -1673,47 +1730,46 @@ bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
 		NSArray* added = nil;
 		{
 			std::lock_guard<std::mutex> lock(g_device->m_pipelineArchiveMutex);
+			if (archive.added.count == archive.exported)
+			{
+				return result;
+			}
+
 			added = [[archive.added copy] autorelease];
-			[archive.added removeAllObjects];
+			archive.exported = added.count;
 		}
 
-		if (added.count == 0)
+		if (NSData* data = serializePipelines(added))
 		{
-			return true;
+			const u64 size = data.length;
+			const u8* sizeBytes = reinterpret_cast<const u8*>(&size);
+			const u8* bytes = static_cast<const u8*>(data.bytes);
+			result = archive.data;
+			result.append(sizeBytes, sizeBytes + sizeof(size));
+			result.append(bytes, bytes + size);
 		}
-
-		NSString* path = [NSString stringWithUTF8String:archive.path.c_str()];
-		id<MTLBinaryArchive> output = [[NSFileManager defaultManager] fileExistsAtPath:path] ? openBinaryArchive(path) : nil;
-		if (!output)
-		{
-			output = openBinaryArchive(nil);
-		}
-
-		[output autorelease];
-		for (id descriptor in added)
-		{
-			if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]])
-			{
-				[output addRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
-			}
-			else
-			{
-				[output addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
-			}
-		}
-
-		NSString* temporary = [path stringByAppendingString:@".tmp"];
-		return [output serializeToURL:[NSURL fileURLWithPath:temporary] error:nil]
-			&& rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
 	}
+
+	return result;
 }
 
 void PipelineArchiveMTL::destroy()
 {
+	@autoreleasepool
+	{
+		for (NSURL* file in files)
+		{
+			[[NSFileManager defaultManager] removeItemAtURL:file error:nil];
+		}
+	}
+
+	[files release];
 	[loaded release];
 	[added release];
+	files = nil;
 	loaded = nil;
 	added = nil;
+	data = {};
 }
 
 template <typename Descriptor, typename CreateFunction>
@@ -1725,9 +1781,9 @@ static auto createPipelineState(GfxPipelineArchive h, Descriptor* descriptor, Cr
 	}
 
 	PipelineArchiveMTL& archive = g_device->m_resources.pipelineArchives[h];
-	if (archive.loaded)
+	if (archive.loaded.count != 0)
 	{
-		descriptor.binaryArchives = @[archive.loaded];
+		descriptor.binaryArchives = archive.loaded;
 		if (auto state = create(MTLPipelineOptionFailOnBinaryArchiveMiss))
 		{
 			return state;

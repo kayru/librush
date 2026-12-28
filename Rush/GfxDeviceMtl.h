@@ -191,9 +191,13 @@ struct SamplerMTL : GfxRefCount
 struct PipelineArchiveMTL : GfxRefCount
 {
 	u32 uniqueId = 0;
-	String path;
-	id<MTLBinaryArchive> loaded = nil;
-	NSMutableArray* added = nil; // descriptors of the pipelines not in the file
+	// One Metal archive per session that added pipelines, each a u64 size and its bytes: adding render pipelines to a
+	// loaded archive makes serializeToURL fail. Metal reads and writes them only through files
+	DynamicArray<u8> data;
+	NSMutableArray* files = nil;
+	NSMutableArray* loaded = nil;
+	NSMutableArray* added = nil; // descriptors of the pipelines not loaded
+	NSUInteger exported = 0;
 	void destroy();
 };
 

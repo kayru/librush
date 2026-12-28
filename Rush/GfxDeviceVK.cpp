@@ -5,7 +5,6 @@
 #include "UtilLog.h"
 #include "UtilString.h"
 #include "Window.h"
-#include "UtilFile.h"
 #include "UtilImage.h"
 
 #include <algorithm>
@@ -5694,12 +5693,7 @@ static VkPipelineLayout createPipelineLayoutForBindings(
 
 struct PipelineArchiveHeader
 {
-	static constexpr u32 Magic = 0x41504C47;
-
-	u32 magic   = Magic;
 	u32 version = 1;
-	u64 size    = 0; // of the pipelines after the header
-	u64 hash    = 0;
 	u8  globalKey[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
 
 	bool operator==(const PipelineArchiveHeader&) const = default;
@@ -5723,11 +5717,9 @@ static void appendBytes(DynamicArray<u8>& output, const void* data, size_t size)
 	output.append(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
 }
 
-static PipelineArchiveHeader makePipelineArchiveHeader(const DynamicArray<u8>& pipelines)
+static PipelineArchiveHeader makePipelineArchiveHeader()
 {
 	PipelineArchiveHeader header;
-	header.size = pipelines.size();
-	header.hash = hashFnv1a64(pipelines.data(), pipelines.size());
 	VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
 #if RUSH_PIPELINE_KEY_WRAPPER
 	V(GetPipelineKeyKHR(g_vulkanDevice, nullptr, &key, vkGetPipelineKeyKHR));
@@ -5738,7 +5730,7 @@ static PipelineArchiveHeader makePipelineArchiveHeader(const DynamicArray<u8>& p
 	return header;
 }
 
-GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path)
+GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data)
 {
 	if (!g_device->m_supportedExtensions.KHR_pipeline_binary)
 	{
@@ -5746,46 +5738,38 @@ GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(const char* path)
 	}
 
 	PipelineArchiveVK result;
-	result.path = path;
-
-	FileIn file(path);
 	PipelineArchiveHeader header;
-	if (file.valid() && file.readT(header) == sizeof(header) && header.size == file.length() - sizeof(header))
+	if (data.size() >= sizeof(header))
 	{
-		DynamicArray<u8> data(header.size);
-		if (file.read(data.data(), data.size()) == data.size() && header == makePipelineArchiveHeader(data))
+		memcpy(&header, data.data(), sizeof(header));
+		for (size_t pos = header == makePipelineArchiveHeader() ? sizeof(header) : data.size(); pos != data.size();)
 		{
-			for (size_t pos = 0; pos != data.size();)
-			{
-				ArchivedPipelineHeader pipeline;
-				memcpy(&pipeline, &data[pos], sizeof(pipeline));
-				const u8* key    = data.data() + pos + sizeof(pipeline);
-				const u8* binary = key + pipeline.keySize;
-				result.pipelines[std::string(reinterpret_cast<const char*>(key), pipeline.keySize)].append(binary, binary + pipeline.dataSize);
-				pos += sizeof(pipeline) + pipeline.keySize + pipeline.dataSize;
-			}
+			ArchivedPipelineHeader pipeline;
+			memcpy(&pipeline, &data[pos], sizeof(pipeline));
+			const u8* key    = data.data() + pos + sizeof(pipeline);
+			const u8* binary = key + pipeline.keySize;
+			result.pipelines[std::string(reinterpret_cast<const char*>(key), pipeline.keySize)].append(binary, binary + pipeline.dataSize);
+			pos += sizeof(pipeline) + pipeline.keySize + pipeline.dataSize;
 		}
 	}
 
 	return retainResource(g_device->m_resources.pipelineArchives, result);
 }
 
-bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
+DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
 {
+	DynamicArray<u8> data;
 	if (!h.valid())
 	{
-		return false;
+		return data;
 	}
 
-	PipelineArchiveVK& archive = g_device->m_resources.pipelineArchives[h];
-	DynamicArray<u8>   data;
+	const PipelineArchiveHeader header  = makePipelineArchiveHeader();
+	PipelineArchiveVK&          archive = g_device->m_resources.pipelineArchives[h];
+	std::lock_guard lock(g_device->m_pipelineArchiveMutex);
+	if (archive.dirty)
 	{
-		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
-		if (!archive.dirty)
-		{
-			return true;
-		}
-
+		appendBytes(data, &header, sizeof(header));
 		for (const auto& [key, binaries] : archive.pipelines)
 		{
 			const ArchivedPipelineHeader pipeline = {u32(key.size()), u32(binaries.size())};
@@ -5797,15 +5781,7 @@ bool Gfx_SavePipelineArchive(GfxPipelineArchiveArg h)
 		archive.dirty = false;
 	}
 
-	FileOut file(archive.path.c_str());
-	if (!file.valid())
-	{
-		return false;
-	}
-
-	file.writeT(makePipelineArchiveHeader(data));
-	file.write(data.data(), data.size());
-	return true;
+	return data;
 }
 
 void PipelineArchiveVK::destroy()

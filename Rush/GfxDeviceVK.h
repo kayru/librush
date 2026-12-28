@@ -100,7 +100,6 @@ struct RenderPipelineVK : PipelineBaseVK
 
 struct PipelineArchiveVK : GfxResourceBase
 {
-	String path;
 	std::unordered_map<std::string, DynamicArray<u8>> pipelines; // by pipeline key
 	bool dirty = false;
 
