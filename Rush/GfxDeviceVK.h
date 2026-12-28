@@ -100,7 +100,20 @@ struct RenderPipelineVK : PipelineBaseVK
 
 struct PipelineArchiveVK : GfxResourceBase
 {
-	std::unordered_map<std::string, DynamicArray<u8>> pipelines; // by pipeline key
+	struct Binary
+	{
+		VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+		DynamicArray<u8>       data;
+	};
+
+	struct Pipeline
+	{
+		DynamicArray<const Binary*> binaries;
+		bool                        created = false;
+	};
+
+	std::unordered_map<std::string, Binary>   binaries; // by their keys; pipelines share them
+	std::unordered_map<std::string, Pipeline> pipelines; // by pipeline key
 	bool dirty = false;
 
 	void destroy();

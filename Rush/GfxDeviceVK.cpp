@@ -5693,29 +5693,43 @@ static VkPipelineLayout createPipelineLayoutForBindings(
 
 struct PipelineArchiveHeader
 {
-	u32 version = 1;
+	u32 version = 2;
 	u8  globalKey[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
 
 	bool operator==(const PipelineArchiveHeader&) const = default;
 };
 
-struct ArchivedPipelineHeader
-{
-	u32 keySize  = 0;
-	u32 dataSize = 0;
-};
-
 struct ArchivedBinaryHeader
 {
-	u32 dataSize = 0;
 	u32 keySize  = 0;
 	u8  key[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
+	u32 dataSize = 0;
 };
 
-static void appendBytes(DynamicArray<u8>& output, const void* data, size_t size)
+struct ArchivedPipelineHeader
 {
-	output.append(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
+	u32 keySize     = 0;
+	u8  key[VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR] = {};
+	u32 binaryCount = 0; // u32 indices of the binaries follow
+};
+
+template <typename T>
+static void appendBytes(DynamicArray<u8>& output, const T* data, size_t count)
+{
+	const u8* bytes = reinterpret_cast<const u8*>(data);
+	output.append(bytes, bytes + count * sizeof(T));
 }
+
+template <typename T>
+static T readBytes(ArrayView<const u8> data, size_t& pos)
+{
+	T result;
+	memcpy(&result, data.data() + pos, sizeof(T));
+	pos += sizeof(T);
+	return result;
+}
+
+static std::string keyString(const u8* key, u32 size) { return std::string(reinterpret_cast<const char*>(key), size); }
 
 static PipelineArchiveHeader makePipelineArchiveHeader()
 {
@@ -5738,25 +5752,76 @@ GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data)
 	}
 
 	PipelineArchiveVK result;
-	PipelineArchiveHeader header;
-	if (data.size() >= sizeof(header))
+	size_t            pos = 0;
+	if (data.size() > sizeof(PipelineArchiveHeader) && readBytes<PipelineArchiveHeader>(data, pos) == makePipelineArchiveHeader())
 	{
-		memcpy(&header, data.data(), sizeof(header));
-		for (size_t pos = header == makePipelineArchiveHeader() ? sizeof(header) : data.size(); pos != data.size();)
+		DynamicArray<const PipelineArchiveVK::Binary*> binaries(readBytes<u32>(data, pos));
+		for (const PipelineArchiveVK::Binary*& it : binaries)
 		{
-			ArchivedPipelineHeader pipeline;
-			memcpy(&pipeline, &data[pos], sizeof(pipeline));
-			const u8* key    = data.data() + pos + sizeof(pipeline);
-			const u8* binary = key + pipeline.keySize;
-			result.pipelines[std::string(reinterpret_cast<const char*>(key), pipeline.keySize)].append(binary, binary + pipeline.dataSize);
-			pos += sizeof(pipeline) + pipeline.keySize + pipeline.dataSize;
+			const ArchivedBinaryHeader header = readBytes<ArchivedBinaryHeader>(data, pos);
+			PipelineArchiveVK::Binary& binary = result.binaries[keyString(header.key, header.keySize)];
+			binary.key.keySize = header.keySize;
+			memcpy(binary.key.key, header.key, header.keySize);
+			binary.data.append(data.data() + pos, data.data() + pos + header.dataSize);
+			pos += header.dataSize;
+			it = &binary;
+		}
+
+		while (pos != data.size())
+		{
+			const ArchivedPipelineHeader header   = readBytes<ArchivedPipelineHeader>(data, pos);
+			PipelineArchiveVK::Pipeline& pipeline = result.pipelines[keyString(header.key, header.keySize)];
+			for (u32 i = 0; i < header.binaryCount; ++i)
+			{
+				pipeline.binaries.push_back(binaries[readBytes<u32>(data, pos)]);
+			}
 		}
 	}
 
 	return retainResource(g_device->m_resources.pipelineArchives, result);
 }
 
-DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
+static DynamicArray<u8> writePipelineArchive(const PipelineArchiveHeader& header, const PipelineArchiveVK& archive, bool createdOnly)
+{
+	std::unordered_map<const PipelineArchiveVK::Binary*, u32> indices;
+	DynamicArray<u8> binaries;
+	DynamicArray<u8> pipelines;
+	for (const auto& [key, pipeline] : archive.pipelines)
+	{
+		if (createdOnly && !pipeline.created)
+		{
+			continue;
+		}
+
+		ArchivedPipelineHeader pipelineHeader = {u32(key.size())};
+		memcpy(pipelineHeader.key, key.data(), key.size());
+		pipelineHeader.binaryCount = u32(pipeline.binaries.size());
+		appendBytes(pipelines, &pipelineHeader, 1);
+		for (const PipelineArchiveVK::Binary* binary : pipeline.binaries)
+		{
+			const auto [it, added] = indices.try_emplace(binary, u32(indices.size()));
+			appendBytes(pipelines, &it->second, 1);
+			if (added)
+			{
+				ArchivedBinaryHeader binaryHeader = {binary->key.keySize};
+				memcpy(binaryHeader.key, binary->key.key, binary->key.keySize);
+				binaryHeader.dataSize = u32(binary->data.size());
+				appendBytes(binaries, &binaryHeader, 1);
+				appendBytes(binaries, binary->data.data(), binary->data.size());
+			}
+		}
+	}
+
+	DynamicArray<u8> result;
+	const u32        binaryCount = u32(indices.size());
+	appendBytes(result, &header, 1);
+	appendBytes(result, &binaryCount, 1);
+	appendBytes(result, binaries.data(), binaries.size());
+	appendBytes(result, pipelines.data(), pipelines.size());
+	return result;
+}
+
+DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h, u64 maxSize)
 {
 	DynamicArray<u8> data;
 	if (!h.valid())
@@ -5769,13 +5834,10 @@ DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
 	std::lock_guard lock(g_device->m_pipelineArchiveMutex);
 	if (archive.dirty)
 	{
-		appendBytes(data, &header, sizeof(header));
-		for (const auto& [key, binaries] : archive.pipelines)
+		data = writePipelineArchive(header, archive, false);
+		if (data.size() > maxSize)
 		{
-			const ArchivedPipelineHeader pipeline = {u32(key.size()), u32(binaries.size())};
-			appendBytes(data, &pipeline, sizeof(pipeline));
-			appendBytes(data, key.data(), key.size());
-			appendBytes(data, binaries.data(), binaries.size());
+			data = writePipelineArchive(header, archive, true);
 		}
 
 		archive.dirty = false;
@@ -5789,9 +5851,10 @@ void PipelineArchiveVK::destroy()
 	RUSH_ASSERT(m_refs == 0);
 
 	pipelines.clear();
+	binaries.clear();
 }
 
-static DynamicArray<u8> capturePipelineBinaries(VkPipeline pipeline)
+static DynamicArray<PipelineArchiveVK::Binary> capturePipelineBinaries(VkPipeline pipeline)
 {
 	VkPipelineBinaryCreateInfoKHR createInfo = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
 	createInfo.pipeline                      = pipeline;
@@ -5801,23 +5864,19 @@ static DynamicArray<u8> capturePipelineBinaries(VkPipeline pipeline)
 	handles.pPipelineBinaries = binaries.data();
 	const bool created        = vkCreatePipelineBinariesKHR(g_vulkanDevice, &createInfo, g_allocationCallbacks, &handles) == VK_SUCCESS;
 
-	DynamicArray<u8> result;
+	DynamicArray<PipelineArchiveVK::Binary> result;
 	for (VkPipelineBinaryKHR binary : binaries)
 	{
 		if (created)
 		{
 			VkPipelineBinaryDataInfoKHR dataInfo = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR};
 			dataInfo.pipelineBinary              = binary;
-			VkPipelineBinaryKeyKHR key           = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-			size_t                 size          = 0;
-			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &key, &size, nullptr));
-			DynamicArray<u8> data(size);
-			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &key, &size, data.data()));
-
-			ArchivedBinaryHeader header = {u32(size), key.keySize};
-			memcpy(header.key, key.key, key.keySize);
-			appendBytes(result, &header, sizeof(header));
-			appendBytes(result, data.data(), size);
+			PipelineArchiveVK::Binary stored;
+			size_t                    size = 0;
+			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &stored.key, &size, nullptr));
+			stored.data.resize(size);
+			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &stored.key, &size, stored.data.data()));
+			result.push_back(std::move(stored));
 		}
 
 		vkDestroyPipelineBinaryKHR(g_vulkanDevice, binary, g_allocationCallbacks);
@@ -5831,20 +5890,14 @@ static DynamicArray<u8> capturePipelineBinaries(VkPipeline pipeline)
 }
 
 template <typename CreateInfo, typename CreateFunction>
-static VkPipeline createPipelineFromBinaries(CreateInfo info, const DynamicArray<u8>& data, CreateFunction create)
+static VkPipeline createPipelineFromBinaries(CreateInfo info, const DynamicArray<const PipelineArchiveVK::Binary*>& stored, CreateFunction create)
 {
 	DynamicArray<VkPipelineBinaryKeyKHR>  keys;
 	DynamicArray<VkPipelineBinaryDataKHR> datas;
-	for (size_t pos = 0; pos != data.size();)
+	for (const PipelineArchiveVK::Binary* binary : stored)
 	{
-		ArchivedBinaryHeader header;
-		memcpy(&header, &data[pos], sizeof(header));
-		VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-		key.keySize                = header.keySize;
-		memcpy(key.key, header.key, header.keySize);
-		keys.push_back(key);
-		datas.push_back({header.dataSize, const_cast<u8*>(data.data() + pos + sizeof(header))});
-		pos += sizeof(header) + header.dataSize;
+		keys.push_back(binary->key);
+		datas.push_back({binary->data.size(), const_cast<u8*>(binary->data.data())});
 	}
 
 	const VkPipelineBinaryKeysAndDataKHR keysAndData = {u32(keys.size()), keys.data(), datas.data()};
@@ -5892,20 +5945,21 @@ static VkPipeline createPipeline(CreateInfo& info, GfxPipelineArchive h, CreateF
 	const VkPipelineCreateInfoKHR keyInfo     = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &info};
 	VkPipelineBinaryKeyKHR        pipelineKey = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
 	V(vkGetPipelineKeyKHR(g_vulkanDevice, &keyInfo, &pipelineKey));
-	const std::string key(reinterpret_cast<const char*>(pipelineKey.key), pipelineKey.keySize);
+	const std::string key = keyString(pipelineKey.key, pipelineKey.keySize);
 
-	DynamicArray<u8> binaries;
+	DynamicArray<const PipelineArchiveVK::Binary*> stored;
 	{
 		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
 		if (auto it = archive.pipelines.find(key); it != archive.pipelines.end())
 		{
-			binaries = it->second;
+			it->second.created = true;
+			stored             = it->second.binaries;
 		}
 	}
 
-	if (!binaries.empty())
+	if (!stored.empty())
 	{
-		pipeline = createPipelineFromBinaries(info, binaries, create);
+		pipeline = createPipelineFromBinaries(info, stored, create);
 		if (pipeline != VK_NULL_HANDLE)
 		{
 			return pipeline;
@@ -5918,12 +5972,20 @@ static VkPipeline createPipeline(CreateInfo& info, GfxPipelineArchive h, CreateF
 	V(create(g_vulkanDevice, VK_NULL_HANDLE, 1, &info, g_allocationCallbacks, &pipeline));
 	info.pNext = flags.pNext;
 
-	binaries = capturePipelineBinaries(pipeline);
+	DynamicArray<PipelineArchiveVK::Binary> binaries = capturePipelineBinaries(pipeline);
 	if (!binaries.empty())
 	{
 		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
-		archive.pipelines[key] = std::move(binaries);
-		archive.dirty          = true;
+		PipelineArchiveVK::Pipeline& added = archive.pipelines[key];
+		added.binaries.clear();
+		added.created = true;
+		for (PipelineArchiveVK::Binary& binary : binaries)
+		{
+			// Other threads may be reading a binary stored before, so it is not replaced
+			added.binaries.push_back(&archive.binaries.try_emplace(keyString(binary.key.key, binary.key.keySize), std::move(binary)).first->second);
+		}
+
+		archive.dirty = true;
 	}
 
 	return pipeline;

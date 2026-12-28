@@ -1716,7 +1716,7 @@ GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data)
 	}
 }
 
-DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
+DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h, u64 maxSize)
 {
 	DynamicArray<u8> result;
 	if (!h.valid())
@@ -1744,7 +1744,11 @@ DynamicArray<u8> Gfx_GetPipelineArchiveData(GfxPipelineArchiveArg h)
 			const u64 size = data.length;
 			const u8* sizeBytes = reinterpret_cast<const u8*>(&size);
 			const u8* bytes = static_cast<const u8*>(data.bytes);
-			result = archive.data;
+			if (archive.data.size() + sizeof(size) + size <= maxSize)
+			{
+				result = archive.data;
+			}
+
 			result.append(sizeBytes, sizeBytes + sizeof(size));
 			result.append(bytes, bytes + size);
 		}
