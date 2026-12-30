@@ -5767,14 +5767,16 @@ GfxOwn<GfxPipelineArchive> Gfx_CreatePipelineArchive(ArrayView<const u8> data)
 	size_t            pos = 0;
 	if (data.size() > sizeof(PipelineArchiveHeader) && readBytes<PipelineArchiveHeader>(data, pos) == makePipelineArchiveHeader())
 	{
-		DynamicArray<const PipelineArchiveVK::Binary*> binaries(readBytes<u32>(data, pos));
-		for (const PipelineArchiveVK::Binary*& it : binaries)
+		DynamicArray<PipelineArchiveVK::Binary*> binaries(readBytes<u32>(data, pos));
+		for (PipelineArchiveVK::Binary*& it : binaries)
 		{
 			const ArchivedBinaryHeader header = readBytes<ArchivedBinaryHeader>(data, pos);
 			PipelineArchiveVK::Binary& binary = result.binaries[keyString(header.key, header.keySize)];
 			binary.key.keySize = header.keySize;
 			memcpy(binary.key.key, header.key, header.keySize);
-			binary.data.append(data.data() + pos, data.data() + pos + header.dataSize);
+			DynamicArray<u8> bytes;
+			bytes.append(data.data() + pos, data.data() + pos + header.dataSize);
+			binary.data = std::make_shared<const DynamicArray<u8>>(std::move(bytes));
 			pos += header.dataSize;
 			it = &binary;
 		}
@@ -5817,9 +5819,9 @@ static DynamicArray<u8> writePipelineArchive(const PipelineArchiveHeader& header
 			{
 				ArchivedBinaryHeader binaryHeader = {binary->key.keySize};
 				memcpy(binaryHeader.key, binary->key.key, binary->key.keySize);
-				binaryHeader.dataSize = u32(binary->data.size());
+				binaryHeader.dataSize = u32(binary->data->size());
 				appendBytes(binaries, &binaryHeader, 1);
-				appendBytes(binaries, binary->data.data(), binary->data.size());
+				appendBytes(binaries, binary->data->data(), binary->data->size());
 			}
 		}
 	}
@@ -5886,8 +5888,9 @@ static DynamicArray<PipelineArchiveVK::Binary> capturePipelineBinaries(VkPipelin
 			PipelineArchiveVK::Binary stored;
 			size_t                    size = 0;
 			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &stored.key, &size, nullptr));
-			stored.data.resize(size);
-			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &stored.key, &size, stored.data.data()));
+			DynamicArray<u8> bytes(size);
+			V(vkGetPipelineBinaryDataKHR(g_vulkanDevice, &dataInfo, &stored.key, &size, bytes.data()));
+			stored.data = std::make_shared<const DynamicArray<u8>>(std::move(bytes));
 			result.push_back(std::move(stored));
 		}
 
@@ -5902,14 +5905,14 @@ static DynamicArray<PipelineArchiveVK::Binary> capturePipelineBinaries(VkPipelin
 }
 
 template <typename CreateInfo, typename CreateFunction>
-static VkPipeline createPipelineFromBinaries(CreateInfo info, const DynamicArray<const PipelineArchiveVK::Binary*>& stored, CreateFunction create)
+static VkPipeline createPipelineFromBinaries(CreateInfo info, const DynamicArray<PipelineArchiveVK::Binary>& stored, CreateFunction create)
 {
 	DynamicArray<VkPipelineBinaryKeyKHR>  keys;
 	DynamicArray<VkPipelineBinaryDataKHR> datas;
-	for (const PipelineArchiveVK::Binary* binary : stored)
+	for (const PipelineArchiveVK::Binary& binary : stored)
 	{
-		keys.push_back(binary->key);
-		datas.push_back({binary->data.size(), const_cast<u8*>(binary->data.data())});
+		keys.push_back(binary.key);
+		datas.push_back({binary.data->size(), const_cast<u8*>(binary.data->data())});
 	}
 
 	const VkPipelineBinaryKeysAndDataKHR keysAndData = {u32(keys.size()), keys.data(), datas.data()};
@@ -5959,13 +5962,16 @@ static VkPipeline createPipeline(CreateInfo& info, GfxPipelineArchive h, CreateF
 	V(vkGetPipelineKeyKHR(g_vulkanDevice, &keyInfo, &pipelineKey));
 	const std::string key = keyString(pipelineKey.key, pipelineKey.keySize);
 
-	DynamicArray<const PipelineArchiveVK::Binary*> stored;
+	DynamicArray<PipelineArchiveVK::Binary> stored;
 	{
 		std::lock_guard lock(g_device->m_pipelineArchiveMutex);
 		if (auto it = archive.pipelines.find(key); it != archive.pipelines.end())
 		{
 			it->second.created = true;
-			stored             = it->second.binaries;
+			for (const PipelineArchiveVK::Binary* binary : it->second.binaries)
+			{
+				stored.push_back(*binary);
+			}
 		}
 	}
 
@@ -5993,8 +5999,14 @@ static VkPipeline createPipeline(CreateInfo& info, GfxPipelineArchive h, CreateF
 		added.created = true;
 		for (PipelineArchiveVK::Binary& binary : binaries)
 		{
-			// Other threads may be reading a binary stored before, so it is not replaced
-			added.binaries.push_back(&archive.binaries.try_emplace(keyString(binary.key.key, binary.key.keySize), std::move(binary)).first->second);
+			// NVIDIA refuses binaries that another program compressed with its own dictionary
+			PipelineArchiveVK::Binary& kept = archive.binaries[keyString(binary.key.key, binary.key.keySize)];
+			if (!kept.data || !stored.empty())
+			{
+				kept = std::move(binary);
+			}
+
+			added.binaries.push_back(&kept);
 		}
 
 		archive.dirty = true;

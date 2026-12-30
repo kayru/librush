@@ -18,6 +18,7 @@
 #include "UtilRangeAllocator.h"
 #include "UtilString.h"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -102,14 +103,14 @@ struct PipelineArchiveVK : GfxResourceBase
 {
 	struct Binary
 	{
-		VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-		DynamicArray<u8>       data;
+		VkPipelineBinaryKeyKHR                  key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+		std::shared_ptr<const DynamicArray<u8>> data;
 	};
 
 	struct Pipeline
 	{
-		DynamicArray<const Binary*> binaries;
-		bool                        created = false;
+		DynamicArray<Binary*> binaries;
+		bool                  created = false;
 	};
 
 	std::unordered_map<std::string, Binary>   binaries; // by their keys; pipelines share them
