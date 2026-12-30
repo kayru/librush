@@ -536,6 +536,7 @@ public:
 	DynamicArray<VkSemaphore> m_renderCompleteSemaphores;
 	u32                   m_swapChainIndex = 0;
 	bool                  m_swapChainValid = false;
+	bool                  m_surfaceLost    = false;
 	bool                  m_swapChainSuboptimal = false;
 	bool                  m_swapChainCopySupported = false;
 	// This frame owns m_swapChainIndex and must present it

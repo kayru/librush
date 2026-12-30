@@ -1817,6 +1817,16 @@ void GfxDevice::createSwapChain()
 	RUSH_ASSERT_MSG(!m_cfg.headless, "GfxDevice::createSwapChain called in headless mode.");
 	RUSH_ASSERT(!m_backBufferAcquired);
 
+	if (m_surfaceLost)
+	{
+		V(vkQueueWaitIdle(m_graphicsQueue));
+		vkDestroySwapchainKHR(m_vulkanDevice, m_swapChain, g_allocationCallbacks);
+		vkDestroySurfaceKHR(m_vulkanInstance, m_swapChainSurface, g_allocationCallbacks);
+		m_swapChain        = VK_NULL_HANDLE;
+		m_swapChainSurface = VK_NULL_HANDLE;
+		m_surfaceLost      = false;
+	}
+
 	if (!m_swapChainSurface)
 	{
 #if defined(RUSH_PLATFORM_WINDOWS)
@@ -2183,11 +2193,12 @@ bool GfxDevice::acquireBackBuffer()
         m_vulkanDevice, m_swapChain, UINT64_MAX, presentCompleteSemaphore, VK_NULL_HANDLE, &nextSwapChainIndex);
 	Gfx_RecordDisplayWait(m_stats, waitBegin, Timer::nowNs());
 
-	if (result == VK_ERROR_OUT_OF_DATE_KHR)
+	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
 	{
 		// Recreating resizes m_frameData, which this frame is recording into, so the next frame does it
 		freeSemaphore(presentCompleteSemaphore);
 		m_swapChainValid = false;
+		m_surfaceLost    = result == VK_ERROR_SURFACE_LOST_KHR;
 		return false;
 	}
 	if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
@@ -4394,13 +4405,14 @@ GfxProgressId Gfx_Present()
 		const u64 waitBegin = Timer::nowNs();
 		VkResult  result    = vkQueuePresentKHR(g_device->m_graphicsQueue, &presentInfo);
 		Gfx_RecordDisplayWait(g_device->m_stats, waitBegin, Timer::nowNs());
-		if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR && result != VK_ERROR_OUT_OF_DATE_KHR)
+		if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR && result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR)
 		{
 			RUSH_LOG_FATAL("vkQueuePresentKHR returned code %d (%s)", result, toString(result));
 		}
 		if (result != VK_SUCCESS || g_device->m_swapChainSuboptimal)
 		{
 			g_device->m_swapChainValid = false;
+			g_device->m_surfaceLost    = result == VK_ERROR_SURFACE_LOST_KHR;
 		}
 	}
 
